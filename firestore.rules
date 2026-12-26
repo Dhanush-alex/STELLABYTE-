@@ -1,0 +1,351 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default-deny everything unless explicitly matched below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Global Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidThinkingLevel(level) {
+      return level is string && level in ['minimal', 'low', 'medium', 'high'];
+    }
+
+    function isValidTheme(theme) {
+      return theme is string && theme in ['light', 'dark'];
+    }
+
+    function isValidRole(role) {
+      return role is string && role in ['user', 'assistant'];
+    }
+
+    // --- Entity Validation Blueprints (called on both create and update; no existing()/diff()) ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'displayName',
+          'photoURL',
+          'defaultSystemPrompt',
+          'defaultPresetId',
+          'defaultThinkingLevel',
+          'theme',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'displayName',
+          'photoURL',
+          'defaultSystemPrompt',
+          'defaultPresetId',
+          'defaultThinkingLevel',
+          'theme',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.photoURL is string && data.photoURL.size() <= 2048
+        && data.defaultSystemPrompt is string && data.defaultSystemPrompt.size() <= 8000
+        && data.defaultPresetId is string && data.defaultPresetId.size() <= 128
+        && isValidThinkingLevel(data.defaultThinkingLevel)
+        && isValidTheme(data.theme)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPromptPreset(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'name',
+          'description',
+          'content',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'name',
+          'description',
+          'content',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.description is string && data.description.size() <= 240
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 8000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'title',
+          'systemPrompt',
+          'thinkingLevel',
+          'messageCount',
+          'lastMessagePreview',
+          'pinned',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'title',
+          'systemPrompt',
+          'thinkingLevel',
+          'messageCount',
+          'lastMessagePreview',
+          'pinned',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.systemPrompt is string && data.systemPrompt.size() <= 8000
+        && isValidThinkingLevel(data.thinkingLevel)
+        && data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 10000
+        && data.lastMessagePreview is string && data.lastMessagePreview.size() <= 240
+        && data.pinned is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data, userId, conversationId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'conversationId',
+          'role',
+          'content',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'conversationId',
+          'role',
+          'content',
+          'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isValidId(data.conversationId)
+        && data.conversationId == conversationId
+        && isValidRole(data.role)
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 32000
+        && data.createdAt is timestamp;
+    }
+
+    // Master Gate helper verifying parent conversation ownership
+    function ownsParentConversation(userId, conversationId) {
+      let path = /databases/$(database)/documents/users/$(userId)/conversations/$(conversationId);
+      return exists(path) && get(path).data.ownerId == request.auth.uid;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. User Profile & Preferences (no PII stored)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update Workspace Preferences / Default System Prompt
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'photoURL',
+            'defaultSystemPrompt',
+            'defaultPresetId',
+            'defaultThinkingLevel',
+            'theme',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      // 2. Saved Custom System Prompt Presets
+      match /prompts/{promptId} {
+        allow get: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(promptId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(promptId)
+          && isValidPromptPreset(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(promptId)
+          && isValidPromptPreset(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Edit Prompt Preset
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'description',
+              'content',
+              'updatedAt'
+            ])
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(promptId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      // 3. Conversations
+      match /conversations/{conversationId} {
+        allow get: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && isValidConversation(incoming(), userId)
+          && incoming().messageCount == 0
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && isValidConversation(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Rename conversation
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt']) ||
+            // Action: Toggle pin
+            incoming().diff(existing()).affectedKeys().hasOnly(['pinned', 'updatedAt']) ||
+            // Action: Update per-chat system prompt or thinking level
+            incoming().diff(existing()).affectedKeys().hasOnly(['systemPrompt', 'thinkingLevel', 'updatedAt']) ||
+            // Action: Record latest message metadata / title sync
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'messageCount',
+              'lastMessagePreview',
+              'systemPrompt',
+              'thinkingLevel',
+              'updatedAt'
+            ])
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && existing().ownerId == request.auth.uid;
+
+        // 4. Messages Subcollection (Master Gate synced with parent Conversation)
+        match /messages/{messageId} {
+          allow get: if isSignedIn()
+            && isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && isOwner(userId)
+            && existing().ownerId == request.auth.uid;
+
+          allow list: if isOwner(userId)
+            && resource.data.ownerId == request.auth.uid;
+
+          allow create: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && isValidChatMessage(incoming(), userId, conversationId)
+            && incoming().createdAt == request.time
+            && ownsParentConversation(userId, conversationId);
+
+          allow update: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && isValidChatMessage(incoming(), userId, conversationId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().conversationId == existing().conversationId
+            && incoming().role == existing().role
+            && incoming().createdAt == existing().createdAt
+            && ownsParentConversation(userId, conversationId)
+            && (
+              // Action: Update assistant content (e.g., on regenerate)
+              incoming().diff(existing()).affectedKeys().hasOnly(['content'])
+            );
+
+          allow delete: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && existing().ownerId == request.auth.uid
+            && ownsParentConversation(userId, conversationId);
+        }
+      }
+    }
+  }
+}

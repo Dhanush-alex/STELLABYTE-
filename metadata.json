@@ -1,0 +1,6 @@
+{
+  "name": "STELLABYE Y1",
+  "description": "Conversational AI workspace powered by the STELLABYE Y1 model with custom system prompts and saved chat history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

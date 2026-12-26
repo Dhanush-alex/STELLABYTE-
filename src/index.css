@@ -1,0 +1,266 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* Signature STELLABYTE Y1 dual palette:
+   - Light mode: Sea-Glass Daylight (mineral mist-sage & burnished brass)
+   - Dark mode (default): Deep Observatory (petrol-teal & starlight copper-amber) */
+:root {
+  --sb-canvas: #ebf1f0;
+  --sb-canvas-glow: #f5f9f8;
+  --sb-sidebar: #dce8e6;
+  --sb-surface: #f4f8f7;
+  --sb-surface-hover: #e3eeec;
+  --sb-surface-active: #cddfda;
+  --sb-bubble-user: #d0e2de;
+  --sb-bubble-user-border: #b1cbc6;
+  --sb-border: #bed1cd;
+  --sb-border-strong: #9fbab4;
+  --sb-ink: #10242a;
+  --sb-ink-secondary: #2b4a53;
+  --sb-ink-muted: #4b6b74;
+  --sb-accent: #b66d24;
+  --sb-accent-hover: #9f5d1c;
+  --sb-accent-soft: rgba(182, 109, 36, 0.13);
+  --sb-accent-ink: #fdf9f4;
+  --sb-teal: #0f766e;
+  --sb-teal-soft: rgba(15, 118, 110, 0.12);
+  --sb-ring: rgba(15, 118, 110, 0.18);
+  --sb-code-bg: #0c1a20;
+  --sb-code-header: #11252d;
+  --sb-code-border: #1e3b46;
+  --sb-shadow: 0 4px 20px rgba(16, 36, 42, 0.08);
+  --sb-shadow-composer: 0 6px 26px rgba(16, 36, 42, 0.09);
+}
+
+.dark {
+  --sb-canvas: #0e1c22;
+  --sb-canvas-glow: #17303a;
+  --sb-sidebar: #0a151a;
+  --sb-surface: #13262e;
+  --sb-surface-hover: #19313b;
+  --sb-surface-active: #1d3945;
+  --sb-bubble-user: #1b3641;
+  --sb-bubble-user-border: #2c5261;
+  --sb-border: #1f3943;
+  --sb-border-strong: #2d5160;
+  --sb-ink: #e8f1f2;
+  --sb-ink-secondary: #bfd2d7;
+  --sb-ink-muted: #86a7b1;
+  --sb-accent: #e09f5a;
+  --sb-accent-hover: #ebb070;
+  --sb-accent-soft: rgba(224, 159, 90, 0.15);
+  --sb-accent-ink: #161009;
+  --sb-teal: #5cc8c2;
+  --sb-teal-soft: rgba(92, 200, 194, 0.14);
+  --sb-ring: rgba(224, 159, 90, 0.14);
+  --sb-code-bg: #081217;
+  --sb-code-header: #0d1d24;
+  --sb-code-border: #1c3540;
+  --sb-shadow: 0 8px 28px rgba(2, 10, 14, 0.42);
+  --sb-shadow-composer: 0 8px 32px rgba(2, 10, 14, 0.36);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+    background-color: var(--sb-canvas);
+    color: var(--sb-ink);
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Signature observatory dome ambient radial backdrop */
+.sb-dome-bg {
+  background-color: var(--sb-canvas);
+  background-image:
+    radial-gradient(68% 48% at 50% 0%, var(--sb-canvas-glow) 0%, transparent 72%),
+    radial-gradient(45% 40% at 88% 92%, var(--sb-teal-soft) 0%, transparent 75%);
+}
+
+/* Subtle custom scrollbars matching petrol-teal / sea-glass palette */
+.custom-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: var(--sb-border-strong) transparent;
+}
+.custom-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background-color: var(--sb-border-strong);
+  border-radius: 9999px;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: var(--sb-ink-muted);
+}
+
+/* Markdown prose styling tuned for Observatory & Sea-Glass palettes */
+.prose-stellabye {
+  font-size: 0.96875rem;
+  line-height: 1.72;
+  color: var(--sb-ink);
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+}
+.prose-stellabye > *:first-child {
+  margin-top: 0;
+}
+.prose-stellabye > *:last-child {
+  margin-bottom: 0;
+}
+.prose-stellabye p {
+  margin: 0.78rem 0;
+}
+.prose-stellabye h1,
+.prose-stellabye h2,
+.prose-stellabye h3,
+.prose-stellabye h4 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+  color: var(--sb-ink);
+  margin-top: 1.45rem;
+  margin-bottom: 0.6rem;
+}
+.prose-stellabye h1 { font-size: 1.5rem; }
+.prose-stellabye h2 { font-size: 1.25rem; }
+.prose-stellabye h3 { font-size: 1.075rem; }
+.prose-stellabye ul,
+.prose-stellabye ol {
+  margin: 0.75rem 0;
+  padding-left: 1.5rem;
+}
+.prose-stellabye ul { list-style-type: disc; }
+.prose-stellabye ol { list-style-type: decimal; }
+.prose-stellabye li {
+  margin: 0.35rem 0;
+  padding-left: 0.2rem;
+}
+.prose-stellabye li::marker {
+  color: var(--sb-accent);
+}
+.prose-stellabye li > ul,
+.prose-stellabye li > ol {
+  margin: 0.3rem 0;
+}
+.prose-stellabye blockquote {
+  margin: 1rem 0;
+  padding: 0.75rem 1rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--sb-border);
+  background-color: var(--sb-surface);
+  font-style: italic;
+  color: var(--sb-ink-secondary);
+}
+.prose-stellabye hr {
+  margin: 1.5rem 0;
+  border: 0;
+  border-top: 1px solid var(--sb-border);
+}
+.prose-stellabye a {
+  color: var(--sb-teal);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.prose-stellabye strong {
+  color: var(--sb-ink);
+  font-weight: 600;
+}
+.prose-stellabye table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0;
+  font-size: 0.875rem;
+  display: block;
+  overflow-x: auto;
+}
+.prose-stellabye th,
+.prose-stellabye td {
+  border: 1px solid var(--sb-border);
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+.prose-stellabye th {
+  font-weight: 600;
+  background-color: var(--sb-surface);
+}
+.prose-stellabye code:not(pre code) {
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  padding: 0.14rem 0.38rem;
+  border-radius: 0.35rem;
+  background-color: var(--sb-teal-soft);
+  color: var(--sb-ink);
+}
+
+/* Highlight.js token colors harmonizing with deep observatory code blocks */
+.code-block-body .hljs {
+  background: transparent;
+  color: #e4f0f2;
+  padding: 0;
+}
+.code-block-body .hljs-comment,
+.code-block-body .hljs-quote { color: #7194a0; font-style: italic; }
+.code-block-body .hljs-keyword,
+.code-block-body .hljs-selector-tag,
+.code-block-body .hljs-subst { color: #e8b173; }
+.code-block-body .hljs-number,
+.code-block-body .hljs-literal,
+.code-block-body .hljs-variable,
+.code-block-body .hljs-template-variable { color: #f6c989; }
+.code-block-body .hljs-string,
+.code-block-body .hljs-doctag { color: #8ad6c7; }
+.code-block-body .hljs-title,
+.code-block-body .hljs-section,
+.code-block-body .hljs-selector-id { color: #7ecfd8; }
+.code-block-body .hljs-type,
+.code-block-body .hljs-class .hljs-title { color: #94d8df; }
+.code-block-body .hljs-attr,
+.code-block-body .hljs-attribute { color: #76d4cd; }
+.code-block-body .hljs-built_in,
+.code-block-body .hljs-builtin-name { color: #f0a875; }
+.code-block-body .hljs-deletion { color: #f39d9d; }
+.code-block-body .hljs-addition { color: #8ad6c7; }
+
+/* Streaming cursor pulse in signature starlight brass */
+@keyframes stellabye-blink {
+  0%, 45% { opacity: 1; }
+  55%, 100% { opacity: 0.2; }
+}
+.streaming-cursor {
+  display: inline-block;
+  width: 0.45rem;
+  height: 1rem;
+  margin-left: 0.18rem;
+  vertical-align: -0.15rem;
+  border-radius: 2px;
+  background-color: var(--sb-accent);
+  animation: stellabye-blink 880ms ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .streaming-cursor {
+    animation: none;
+    opacity: 0.8;
+  }
+}
