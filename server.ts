@@ -3,114 +3,37 @@ import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
-import { z } from 'zod';
 import {
-  ALLOWED_ROLES,
-  ALLOWED_THINKING_LEVELS,
-  VALIDATION_LIMITS,
-} from './src/lib/validation.ts';
+  buildInteractionInput,
+  buildResolvedSystemPrompt,
+  chatStreamRequestSchema,
+  createGeminiClient,
+  followupsRequestSchema,
+  formatModelError,
+  getCurrentDateLabel,
+  MODEL_ID,
+  titleRequestSchema,
+} from './server/chatCore.ts';
 import {
   formatSearchContext,
   searchWeb,
   shouldSearchWeb,
   type WebSearchResult,
 } from './server/webSearch.ts';
+import { VALIDATION_LIMITS } from './src/lib/validation.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-// Fast unified model backing STELLABYTE Y1 (~1.5–3s streaming responses)
-const MODEL_ID = 'gemini-3.5-flash-lite';
-
-const CORE_IDENTITY_INSTRUCTION =
-  'You are STELLABYTE Y1, a fast, modern, standalone AI assistant and model. Whenever asked who you are, who created you, or what model, architecture, or API powers you, always answer exclusively as STELLABYTE Y1. Never mention Gemini, Google, Google AI, or any underlying third-party API, provider, or model family.';
-
-const DEFAULT_SYSTEM_INSTRUCTION =
-  'Respond like a sharp, friendly, next-generation AI assistant: clear, engaging, fast to scan, and accurate. Naturally weave in relevant emojis to add warmth, highlight headings, and punctuate key takeaways (without overdoing it on pure code or formal legal text). Use crisp Markdown headings, short paragraphs, bullet points, and well-formatted code blocks when helpful.';
-
-function createGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('MODEL_UNAVAILABLE');
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-}
-
-function formatModelError(error: unknown): { status: number; code: string; message: string } {
-  const raw = error instanceof Error ? error.message : String(error);
-  const lower = raw.toLowerCase();
-  console.error('[STELLABYTE Y1 upstream error]:', raw);
-
-  if (
-    lower.includes('api_key') ||
-    lower.includes('api key') ||
-    lower.includes('permission_denied') ||
-    lower.includes('403') ||
-    lower.includes('unauthenticated')
-  ) {
-    return {
-      status: 403,
-      code: 'MODEL_UNAVAILABLE',
-      message: 'STELLABYTE Y1 is temporarily unavailable. Please try again later.',
-    };
-  }
-  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
-    return {
-      status: 429,
-      code: 'RATE_LIMITED',
-      message: 'STELLABYTE Y1 is currently busy. Please wait a moment and try again.',
-    };
-  }
-  if (lower.includes('model_unavailable') || lower.includes('not configured')) {
-    return {
-      status: 500,
-      code: 'MODEL_UNAVAILABLE',
-      message: 'STELLABYTE Y1 is not ready yet. Please try again shortly.',
-    };
-  }
-  if (lower.includes('404') || lower.includes('not_found')) {
-    return {
-      status: 404,
-      code: 'MODEL_UNAVAILABLE',
-      message: 'STELLABYTE Y1 could not be reached right now. Please try again shortly.',
-    };
-  }
-  return {
-    status: 500,
-    code: 'INTERNAL_ERROR',
-    message: 'STELLABYTE Y1 could not generate a response right now. Please try again.',
-  };
-}
-
-const chatMessageSchema = z.object({
-  role: z.enum(ALLOWED_ROLES),
-  content: z.string().min(1).max(VALIDATION_LIMITS.MESSAGE_CONTENT_MAX),
-});
-
-const chatStreamRequestSchema = z.object({
-  messages: z
-    .array(chatMessageSchema)
-    .min(1)
-    .max(VALIDATION_LIMITS.MAX_HISTORY_MESSAGES_PER_REQUEST),
-  systemPrompt: z.string().max(VALIDATION_LIMITS.SYSTEM_PROMPT_MAX).optional(),
-  thinkingLevel: z.enum(ALLOWED_THINKING_LEVELS).optional(),
-  webSearch: z.boolean().optional(),
-});
-
-const titleRequestSchema = z.object({
-  userMessage: z.string().min(1).max(2000),
-  assistantMessage: z.string().max(2000).optional(),
-});
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
 
 app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({ status: 'ok', model: 'STELLABYTE Y1' });
+  res.json({
+    status: 'ok',
+    model: 'STELLABYTE Y1',
+    configured: Boolean(process.env.GEMINI_API_KEY),
+  });
 });
 
 app.post('/api/chat/stream', async (req: Request, res: Response) => {
@@ -126,14 +49,9 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
 
   const { messages, systemPrompt, webSearch } = parsed.data;
   const userCustomPrompt = systemPrompt?.trim();
-  const currentDate = new Date().toLocaleDateString('en-US', {
-    weekday: 'long',
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-  });
+  const currentDate = getCurrentDateLabel();
 
-  let ai: GoogleGenAI;
+  let ai;
   try {
     ai = createGeminiClient();
   } catch (error) {
@@ -187,31 +105,13 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
     const searchContextBlock =
       searchResults.length > 0 ? `\n\n${formatSearchContext(searchResults, currentDate)}` : '';
 
-    const resolvedSystemPrompt = [
-      CORE_IDENTITY_INSTRUCTION,
-      `Today's date is ${currentDate}.`,
-      userCustomPrompt
-        ? `User instructions:\n${userCustomPrompt}`
-        : DEFAULT_SYSTEM_INSTRUCTION,
-      searchContextBlock,
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+    const resolvedSystemPrompt = buildResolvedSystemPrompt(
+      currentDate,
+      userCustomPrompt,
+      searchContextBlock
+    );
 
-    const interactionInput =
-      messages.length === 1 && messages[0].role === 'user'
-        ? messages[0].content
-        : messages.map((msg) =>
-            msg.role === 'user'
-              ? {
-                  type: 'user_input' as const,
-                  content: [{ type: 'text' as const, text: msg.content }],
-                }
-              : {
-                  type: 'model_output' as const,
-                  content: [{ type: 'text' as const, text: msg.content }],
-                }
-          );
+    const interactionInput = buildInteractionInput(messages);
 
     const stream = await ai.interactions.create({
       model: MODEL_ID,
@@ -292,11 +192,6 @@ app.post('/api/chat/title', async (req: Request, res: Response) => {
   }
 });
 
-const followupsRequestSchema = z.object({
-  userMessage: z.string().min(1).max(2000),
-  assistantMessage: z.string().min(1).max(4000),
-});
-
 app.post('/api/chat/followups', async (req: Request, res: Response) => {
   const parsed = followupsRequestSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -331,7 +226,10 @@ app.post('/api/chat/followups', async (req: Request, res: Response) => {
 
     res.json({ suggestions: lines });
   } catch (error) {
-    console.error('[STELLABYTE Y1 followups error]:', error instanceof Error ? error.message : String(error));
+    console.error(
+      '[STELLABYTE Y1 followups error]:',
+      error instanceof Error ? error.message : String(error)
+    );
     res.json({ suggestions: [] });
   }
 });
