@@ -1,20 +1,17 @@
 import {
   ArrowUp,
-  Check,
-  ChevronDown,
   FileText,
   Globe,
   Mic,
   MicOff,
   Paperclip,
-  SlidersHorizontal,
   Square,
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { generateSafeId } from '../lib/validation.ts';
 import { getSpeechRecognitionCtor, type SpeechRecognitionLike } from '../lib/speech.ts';
-import type { AttachedFile, PromptPreset } from '../types/chat.ts';
+import type { AttachedFile } from '../types/chat.ts';
 
 const MAX_ATTACHMENTS = 3;
 const MAX_FILE_CHARS = 18000;
@@ -40,10 +37,6 @@ interface ChatComposerProps {
   disabled?: boolean;
   webSearchEnabled: boolean;
   onToggleWebSearch: () => void;
-  activePromptLabel: string;
-  presets: PromptPreset[];
-  onSelectPreset: (preset: PromptPreset) => void;
-  onOpenPromptStudio: () => void;
 }
 
 export function ChatComposer({
@@ -59,19 +52,13 @@ export function ChatComposer({
   disabled,
   webSearchEnabled,
   onToggleWebSearch,
-  activePromptLabel,
-  presets,
-  onSelectPreset,
-  onOpenPromptStudio,
 }: ChatComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const menuContainerRef = useRef<HTMLDivElement>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const valueRef = useRef(value);
   valueRef.current = value;
 
-  const [promptMenuOpen, setPromptMenuOpen] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [listening, setListening] = useState(false);
   const speechSupported = Boolean(getSpeechRecognitionCtor());
@@ -82,16 +69,6 @@ export function ChatComposer({
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
   }, [value]);
-
-  useEffect(() => {
-    const handlePointerDown = (e: MouseEvent) => {
-      if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
-        setPromptMenuOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    return () => document.removeEventListener('mousedown', handlePointerDown);
-  }, []);
 
   useEffect(() => {
     return () => {
@@ -205,7 +182,6 @@ export function ChatComposer({
   return (
     <div className="mx-auto w-full max-w-[780px] px-4 pb-4 pt-2 sm:px-6">
       <div
-        ref={menuContainerRef}
         onDragOver={(e) => {
           e.preventDefault();
           setIsDragging(true);
@@ -307,65 +283,6 @@ export function ChatComposer({
               <Globe className="h-3.5 w-3.5 shrink-0" />
               <span>Web</span>
             </button>
-
-            {/* System Prompt Quick Picker */}
-            <div className="relative min-w-0">
-              <button
-                type="button"
-                onClick={() => setPromptMenuOpen((v) => !v)}
-                className="inline-flex max-w-[165px] sm:max-w-[190px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[var(--sb-ink-secondary)] hover:bg-[var(--sb-surface-hover)] hover:text-[var(--sb-ink)] transition-colors whitespace-nowrap"
-                title="Switch system prompt"
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-[var(--sb-accent)]" />
-                <span className="truncate">{activePromptLabel}</span>
-                <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
-              </button>
-
-              {promptMenuOpen ? (
-                <div className="absolute bottom-full left-0 z-30 mb-2 w-64 overflow-hidden rounded-xl border border-[var(--sb-border-strong)] bg-[var(--sb-surface)] shadow-[var(--sb-shadow)]">
-                  <div className="max-h-64 overflow-y-auto p-1.5 custom-scrollbar">
-                    {presets.map((preset) => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        onClick={() => {
-                          onSelectPreset(preset);
-                          setPromptMenuOpen(false);
-                        }}
-                        className="flex w-full flex-col rounded-lg px-2.5 py-2 text-left hover:bg-[var(--sb-surface-hover)] transition-colors"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-xs font-medium text-[var(--sb-ink)]">
-                            {preset.name}
-                          </span>
-                          {preset.name === activePromptLabel ? (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--sb-accent)]" />
-                          ) : null}
-                        </div>
-                        {preset.description ? (
-                          <span className="mt-0.5 line-clamp-1 text-[11px] text-[var(--sb-ink-muted)]">
-                            {preset.description}
-                          </span>
-                        ) : null}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="border-t border-[var(--sb-border)] p-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPromptMenuOpen(false);
-                        onOpenPromptStudio();
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[var(--sb-accent)] hover:bg-[var(--sb-accent-soft)] transition-colors"
-                    >
-                      <SlidersHorizontal className="h-3.5 w-3.5" />
-                      <span>Edit custom prompt</span>
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-            </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">

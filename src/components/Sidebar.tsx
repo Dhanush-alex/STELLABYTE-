@@ -9,7 +9,6 @@ import {
   PinOff,
   Plus,
   Search,
-  SlidersHorizontal,
   Sun,
   Trash2,
   X,
@@ -17,7 +16,7 @@ import {
 import { useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { BrandMark } from './BrandMark.tsx';
-import type { Conversation, PromptPreset } from '../types/chat.ts';
+import type { Conversation } from '../types/chat.ts';
 import type { ThemeMode } from '../lib/validation.ts';
 
 interface SidebarProps {
@@ -32,9 +31,6 @@ interface SidebarProps {
   onRenameConversation: (id: string, title: string) => void;
   onTogglePin: (id: string) => void;
   onDeleteConversation: (id: string) => void;
-  presets: PromptPreset[];
-  onApplyPresetToNewChat: (preset: PromptPreset) => void;
-  onOpenPromptStudio: () => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
   user: User | null;
@@ -98,9 +94,6 @@ export function Sidebar({
   onRenameConversation,
   onTogglePin,
   onDeleteConversation,
-  presets,
-  onApplyPresetToNewChat,
-  onOpenPromptStudio,
   theme,
   onToggleTheme,
   user,
@@ -110,7 +103,6 @@ export function Sidebar({
   signingIn,
 }: SidebarProps) {
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeTab, setActiveTab] = useState<'chats' | 'prompts'>('chats');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
 
@@ -191,38 +183,8 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Segmented switch: History / Prompts */}
-      <div className="px-3 pb-2.5">
-        <div className="grid grid-cols-2 gap-1 rounded-xl bg-[var(--sb-surface)]/75 border border-[var(--sb-border)] p-1">
-          <button
-            type="button"
-            onClick={() => setActiveTab('chats')}
-            className={`rounded-lg px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-              activeTab === 'chats'
-                ? 'bg-[var(--sb-surface-active)] text-[var(--sb-ink)]'
-                : 'text-[var(--sb-ink-muted)] hover:text-[var(--sb-ink)]'
-            }`}
-          >
-            History
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('prompts')}
-            className={`rounded-lg px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-              activeTab === 'prompts'
-                ? 'bg-[var(--sb-surface-active)] text-[var(--sb-ink)]'
-                : 'text-[var(--sb-ink-muted)] hover:text-[var(--sb-ink)]'
-            }`}
-          >
-            Prompts
-          </button>
-        </div>
-      </div>
-
-      {activeTab === 'chats' ? (
-        <>
-          {/* Search filter */}
-          <div className="px-3 pb-2">
+      {/* Search filter */}
+      <div className="px-3 pb-2">
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--sb-ink-muted)]" />
               <input
@@ -362,55 +324,6 @@ export function Sidebar({
               ))
             )}
           </nav>
-        </>
-      ) : (
-        <div className="custom-scrollbar flex-1 overflow-y-auto px-3 pb-4">
-          <div className="flex items-center justify-between py-2">
-            <span className="text-[11px] font-medium text-[var(--sb-ink-muted)]">
-              System prompt library
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                onOpenPromptStudio();
-                onCloseMobile();
-              }}
-              className="inline-flex items-center gap-1 text-xs font-medium text-[var(--sb-accent)] hover:underline whitespace-nowrap"
-            >
-              <SlidersHorizontal className="h-3 w-3" />
-              <span>Manage</span>
-            </button>
-          </div>
-          <ul className="space-y-1.5">
-            {presets.map((preset) => (
-              <li key={preset.id}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onApplyPresetToNewChat(preset);
-                    onCloseMobile();
-                  }}
-                  className="w-full rounded-xl border border-[var(--sb-border)] bg-[var(--sb-surface)] p-3 text-left hover:border-[var(--sb-accent)]/60 transition-colors"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[13px] font-medium text-[var(--sb-ink)]">
-                      {preset.name}
-                    </span>
-                    <span className="shrink-0 text-[11px] text-[var(--sb-ink-muted)]">
-                      {preset.isBuiltIn ? 'Core' : 'Saved'}
-                    </span>
-                  </div>
-                  {preset.description ? (
-                    <p className="mt-1 line-clamp-2 text-xs text-[var(--sb-ink-muted)]">
-                      {preset.description}
-                    </p>
-                  ) : null}
-                </button>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
 
       {/* Footer: theme & account */}
       <div className="shrink-0 border-t border-[var(--sb-border)] p-3 space-y-2">

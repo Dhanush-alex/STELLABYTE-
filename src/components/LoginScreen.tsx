@@ -67,7 +67,7 @@ export function LoginScreen({
             Welcome to STELLABYTE Y1
           </h1>
           <p className="mt-2.5 text-sm leading-relaxed text-[var(--sb-ink-muted)]">
-            Sign in with Google to open your private observatory of conversations and custom prompts.
+            Sign in with Google to open your private observatory of conversations.
           </p>
         </div>
 

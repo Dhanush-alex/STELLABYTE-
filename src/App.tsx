@@ -4,7 +4,6 @@ import {
   ArrowUpRight,
   Check,
   Copy,
-  Download,
   ExternalLink,
   Globe,
   Menu,
@@ -12,7 +11,6 @@ import {
   Pencil,
   RotateCcw,
   Search,
-  SlidersHorizontal,
   Square,
   Volume2,
   X,
@@ -25,7 +23,6 @@ import { CommandPalette } from './components/CommandPalette.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { MarkdownMessage } from './components/MarkdownMessage.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
-import { SystemPromptDrawer } from './components/SystemPromptDrawer.tsx';
 import { generateChatTitle, generateFollowUps, streamChatResponse } from './lib/chatApi.ts';
 import { auth, googleProvider } from './lib/firebase.ts';
 import {
@@ -1047,9 +1044,6 @@ export default function App() {
         onRenameConversation={handleRenameConversation}
         onTogglePin={handleTogglePin}
         onDeleteConversation={handleDeleteConversation}
-        presets={allPresets}
-        onApplyPresetToNewChat={handleApplyPresetToNewChat}
-        onOpenPromptStudio={() => setPromptDrawerOpen(true)}
         theme={theme}
         onToggleTheme={handleToggleTheme}
         user={user}
@@ -1140,31 +1134,6 @@ export default function App() {
               <Search className="h-3.5 w-3.5" />
               <span className="hidden md:inline font-mono text-[11px] opacity-75">⌘K</span>
             </button>
-
-            {activeConversation && activeMessages.length > 0 ? (
-              <button
-                type="button"
-                onClick={handleExportMarkdown}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[var(--sb-ink-secondary)] hover:bg-[var(--sb-surface-hover)] hover:text-[var(--sb-ink)] transition-colors whitespace-nowrap"
-                title="Export chat as Markdown"
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Export</span>
-              </button>
-            ) : null}
-
-            <button
-              type="button"
-              onClick={() => setPromptDrawerOpen((prev) => !prev)}
-              className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap ${
-                promptDrawerOpen
-                  ? 'border-[var(--sb-accent)] bg-[var(--sb-accent-soft)] text-[var(--sb-accent)]'
-                  : 'border-[var(--sb-border-strong)] bg-[var(--sb-surface)] text-[var(--sb-ink)] hover:bg-[var(--sb-surface-hover)] hover:border-[var(--sb-accent)]/50'
-              }`}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">System prompt</span>
-            </button>
           </div>
         </header>
 
@@ -1214,14 +1183,6 @@ export default function App() {
               </h1>
               <p className="mt-2.5 text-center text-xs sm:text-sm text-[var(--sb-ink-muted)]">
                 <span className="font-medium text-[var(--sb-accent)]">STELLABYTE Y1</span>
-                <span className="mx-2 opacity-50" aria-hidden="true">·</span>
-                <button
-                  type="button"
-                  onClick={() => setPromptDrawerOpen(true)}
-                  className="underline decoration-[var(--sb-border-strong)] underline-offset-4 hover:text-[var(--sb-teal)] hover:decoration-[var(--sb-teal)] transition-colors"
-                >
-                  {activePromptLabel === 'STELLABYTE Y1' ? 'Customize system prompt' : activePromptLabel}
-                </button>
               </p>
 
               <div className="mt-8 grid w-full max-w-[660px] grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -1529,27 +1490,8 @@ export default function App() {
           isStreaming={isStreaming}
           webSearchEnabled={webSearchEnabled}
           onToggleWebSearch={() => setWebSearchEnabled((prev) => !prev)}
-          activePromptLabel={activePromptLabel}
-          presets={allPresets}
-          onSelectPreset={(preset) => handleChangeSystemPrompt(preset.content)}
-          onOpenPromptStudio={() => setPromptDrawerOpen(true)}
         />
       </div>
-
-      {/* Right System Prompt Studio Drawer */}
-      <SystemPromptDrawer
-        open={promptDrawerOpen}
-        onClose={() => setPromptDrawerOpen(false)}
-        systemPrompt={activeSystemPrompt}
-        onChangeSystemPrompt={handleChangeSystemPrompt}
-        savedPresets={savedPresets}
-        defaultSystemPrompt={defaultSystemPrompt}
-        onSetDefaultPrompt={handleSetDefaultPrompt}
-        onCreatePreset={handleCreatePreset}
-        onUpdatePreset={handleUpdatePreset}
-        onDeletePreset={handleDeletePreset}
-        isSignedIn={Boolean(user)}
-      />
 
       {/* Quick Command Palette (Cmd/Ctrl + K) */}
       <CommandPalette
@@ -1557,7 +1499,6 @@ export default function App() {
         onClose={() => setCommandPaletteOpen(false)}
         conversations={conversations}
         activeConversationId={activeConversationId}
-        hasActiveMessages={activeMessages.length > 0}
         webSearchEnabled={webSearchEnabled}
         theme={theme}
         onNewChat={handleNewChat}
@@ -1568,8 +1509,6 @@ export default function App() {
         }}
         onToggleWebSearch={() => setWebSearchEnabled((prev) => !prev)}
         onToggleTheme={handleToggleTheme}
-        onOpenPromptStudio={() => setPromptDrawerOpen(true)}
-        onExportMarkdown={handleExportMarkdown}
       />
     </div>
   );

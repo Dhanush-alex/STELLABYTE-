@@ -1,11 +1,9 @@
 import {
-  Download,
   Globe,
   MessageSquare,
   Moon,
   Plus,
   Search,
-  SlidersHorizontal,
   Sun,
   X,
 } from 'lucide-react';
@@ -18,15 +16,12 @@ interface CommandPaletteProps {
   onClose: () => void;
   conversations: Conversation[];
   activeConversationId: string | null;
-  hasActiveMessages: boolean;
   webSearchEnabled: boolean;
   theme: ThemeMode;
   onNewChat: () => void;
   onSelectConversation: (id: string) => void;
   onToggleWebSearch: () => void;
   onToggleTheme: () => void;
-  onOpenPromptStudio: () => void;
-  onExportMarkdown: () => void;
 }
 
 interface PaletteItem {
@@ -43,15 +38,12 @@ export function CommandPalette({
   onClose,
   conversations,
   activeConversationId,
-  hasActiveMessages,
   webSearchEnabled,
   theme,
   onNewChat,
   onSelectConversation,
   onToggleWebSearch,
   onToggleTheme,
-  onOpenPromptStudio,
-  onExportMarkdown,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -90,17 +82,6 @@ export function CommandPalette({
         },
       },
       {
-        id: 'open-prompt',
-        label: 'Edit system prompt',
-        hint: 'Customize behavior',
-        group: 'Actions',
-        icon: <SlidersHorizontal className="h-4 w-4 text-[var(--sb-accent)]" />,
-        onRun: () => {
-          onOpenPromptStudio();
-          onClose();
-        },
-      },
-      {
         id: 'toggle-theme',
         label: theme === 'dark' ? 'Switch to Sea-Glass Daylight' : 'Switch to Deep Observatory',
         hint: theme === 'dark' ? 'Light mode' : 'Dark mode',
@@ -117,20 +98,6 @@ export function CommandPalette({
         },
       },
     ];
-
-    if (hasActiveMessages) {
-      actions.push({
-        id: 'export-md',
-        label: 'Export current chat as Markdown',
-        hint: '.md',
-        group: 'Actions',
-        icon: <Download className="h-4 w-4 text-[var(--sb-ink-secondary)]" />,
-        onRun: () => {
-          onExportMarkdown();
-          onClose();
-        },
-      });
-    }
 
     const convItems: PaletteItem[] = conversations
       .slice(0, 30)
@@ -165,7 +132,6 @@ export function CommandPalette({
   }, [
     conversations,
     activeConversationId,
-    hasActiveMessages,
     webSearchEnabled,
     theme,
     query,
@@ -173,8 +139,6 @@ export function CommandPalette({
     onSelectConversation,
     onToggleWebSearch,
     onToggleTheme,
-    onOpenPromptStudio,
-    onExportMarkdown,
     onClose,
   ]);
 
