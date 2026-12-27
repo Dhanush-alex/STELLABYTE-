@@ -15,15 +15,23 @@ export const CORE_IDENTITY_INSTRUCTION =
 export const DEFAULT_SYSTEM_INSTRUCTION =
   'Respond like a sharp, friendly, next-generation AI assistant: clear, engaging, fast to scan, and accurate. Naturally weave in relevant emojis to add warmth, highlight headings, and punctuate key takeaways (without overdoing it on pure code or formal legal text). Use crisp Markdown headings, short paragraphs, bullet points, and well-formatted code blocks when helpful.';
 
+let cachedClient: GoogleGenAI | null = null;
+let cachedApiKey: string | null = null;
+
 export function createGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error('MODEL_UNAVAILABLE');
   }
-  return new GoogleGenAI({
+  if (cachedClient && cachedApiKey === apiKey) {
+    return cachedClient;
+  }
+  cachedApiKey = apiKey;
+  cachedClient = new GoogleGenAI({
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
+  return cachedClient;
 }
 
 export function formatModelError(error: unknown): {

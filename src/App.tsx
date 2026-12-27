@@ -587,45 +587,41 @@ export default function App() {
     let currentPrompt = activeSystemPrompt;
     let currentLevel = activeThinkingLevel;
     let isFirstTurn = false;
+    let pendingSetupPromise: Promise<void> = Promise.resolve();
 
     if (!targetConvId) {
       isFirstTurn = true;
       const initialTitle = clampString(promptText.replace(/\s+/g, ' '), 48) || 'New chat';
       const newConvId = generateSafeId('conv');
+      const now = Date.now();
+      const optimisticConv: Conversation = {
+        id: newConvId,
+        ownerId: user?.uid ?? 'guest',
+        title: initialTitle,
+        systemPrompt: currentPrompt,
+        thinkingLevel: currentLevel,
+        messageCount: 0,
+        lastMessagePreview: '',
+        pinned: false,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      setConversations((prev) => [optimisticConv, ...prev]);
+      targetConvId = newConvId;
+      setActiveConversationId(newConvId);
 
       if (user) {
-        try {
-          const created = await createConversation(user.uid, {
-            id: newConvId,
-            title: initialTitle,
-            systemPrompt: currentPrompt,
-            thinkingLevel: currentLevel,
-          });
-          setConversations((prev) => [created, ...prev]);
-          targetConvId = created.id;
-        } catch (err) {
-          setErrorBanner(err instanceof Error ? err.message : 'Could not create conversation.');
-          return;
-        }
-      } else {
-        const now = Date.now();
-        const localConv: Conversation = {
+        pendingSetupPromise = createConversation(user.uid, {
           id: newConvId,
-          ownerId: 'guest',
           title: initialTitle,
           systemPrompt: currentPrompt,
           thinkingLevel: currentLevel,
-          messageCount: 0,
-          lastMessagePreview: '',
-          pinned: false,
-          createdAtMs: now,
-          updatedAtMs: now,
-        };
-        setConversations((prev) => [localConv, ...prev]);
-        targetConvId = localConv.id;
+        })
+          .then(() => undefined)
+          .catch((err) => {
+            setErrorBanner(err instanceof Error ? err.message : 'Could not create conversation.');
+          });
       }
-
-      setActiveConversationId(targetConvId);
     }
 
     const existingList = options?.baseHistory ?? messagesByConv[targetConvId] ?? [];
@@ -634,6 +630,7 @@ export default function App() {
     const skipUserSave = Boolean(options?.regenerateMessageId || options?.reuseUserMessageId);
     const userMessageId = skipUserSave ? '' : generateSafeId('msg');
     const assistantMessageId = options?.regenerateMessageId ?? generateSafeId('msg');
+    const FAST_HISTORY_WINDOW = 20;
 
     let historyForApi: { role: 'user' | 'assistant'; content: string }[] = [];
     let updatedCount = existingList.length;
@@ -641,7 +638,7 @@ export default function App() {
     if (options?.regenerateMessageId) {
       historyForApi = existingList
         .filter((m) => m.id !== options.regenerateMessageId && !m.isError)
-        .slice(-VALIDATION_LIMITS.MAX_HISTORY_MESSAGES_PER_REQUEST)
+        .slice(-FAST_HISTORY_WINDOW)
         .map((m) => ({ role: m.role, content: m.content }));
 
       setMessagesByConv((prev) => ({
@@ -665,7 +662,7 @@ export default function App() {
       updatedCount = existingList.length;
       historyForApi = existingList
         .filter((m) => !m.isError)
-        .slice(-VALIDATION_LIMITS.MAX_HISTORY_MESSAGES_PER_REQUEST)
+        .slice(-FAST_HISTORY_WINDOW)
         .map((m) => ({ role: m.role, content: m.content }));
 
       setMessagesByConv((prev) => ({
@@ -693,7 +690,7 @@ export default function App() {
 
       updatedCount = existingList.length + 1;
       historyForApi = [...existingList.filter((m) => !m.isError), userMsg]
-        .slice(-VALIDATION_LIMITS.MAX_HISTORY_MESSAGES_PER_REQUEST)
+        .slice(-FAST_HISTORY_WINDOW)
         .map((m) => ({ role: m.role, content: m.content }));
 
       setMessagesByConv((prev) => ({
@@ -703,21 +700,26 @@ export default function App() {
       setComposerValue('');
 
       if (user) {
-        try {
-          await saveMessageAndTouchConversation(
-            user.uid,
-            targetConvId,
-            { id: userMessageId, role: 'user', content: promptText },
-            {
-              messageCount: updatedCount,
-              lastMessagePreview: promptText,
-              systemPrompt: currentPrompt,
-              thinkingLevel: currentLevel,
-            }
-          );
-        } catch (err) {
-          setErrorBanner(err instanceof Error ? err.message : 'Failed to save your message.');
-        }
+        const uid = user.uid;
+        const convIdSnapshot = targetConvId;
+        pendingSetupPromise = pendingSetupPromise
+          .then(() =>
+            saveMessageAndTouchConversation(
+              uid,
+              convIdSnapshot,
+              { id: userMessageId, role: 'user', content: promptText },
+              {
+                messageCount: updatedCount,
+                lastMessagePreview: promptText,
+                systemPrompt: currentPrompt,
+                thinkingLevel: currentLevel,
+              }
+            )
+          )
+          .then(() => undefined)
+          .catch((err) => {
+            setErrorBanner(err instanceof Error ? err.message : 'Failed to save your message.');
+          });
       }
     }
 
@@ -727,6 +729,20 @@ export default function App() {
 
     let fullText = '';
     let streamFailed = false;
+    let rafId: number | null = null;
+
+    const flushStreamingText = () => {
+      rafId = null;
+      const snapshot = fullText;
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [targetConvId]: (prev[targetConvId] ?? []).map((m) =>
+          m.id === assistantMessageId
+            ? { ...m, content: snapshot, statusText: undefined }
+            : m
+        ),
+      }));
+    };
 
     try {
       await streamChatResponse({
@@ -753,15 +769,9 @@ export default function App() {
         },
         onDelta: (chunk) => {
           fullText += chunk;
-          const snapshot = fullText;
-          setMessagesByConv((prev) => ({
-            ...prev,
-            [targetConvId]: (prev[targetConvId] ?? []).map((m) =>
-              m.id === assistantMessageId
-                ? { ...m, content: snapshot, statusText: undefined }
-                : m
-            ),
-          }));
+          if (rafId === null) {
+            rafId = window.requestAnimationFrame(flushStreamingText);
+          }
         },
       });
     } catch (err) {
@@ -786,6 +796,10 @@ export default function App() {
         }
       }
     } finally {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
       setIsStreaming(false);
       abortControllerRef.current = null;
     }
@@ -821,26 +835,30 @@ export default function App() {
       );
 
       if (user) {
-        try {
-          if (options?.regenerateMessageId) {
-            await updateMessageContent(user.uid, targetConvId, assistantMessageId, finalContent);
-            await updateConversation(user.uid, targetConvId, {
-              lastMessagePreview: finalContent.replace(/\s+/g, ' '),
-            });
-          } else {
-            await saveMessageAndTouchConversation(
-              user.uid,
-              targetConvId,
-              { id: assistantMessageId, role: 'assistant', content: finalContent },
-              {
-                messageCount: finalCount,
+        const uid = user.uid;
+        const convIdSnapshot = targetConvId;
+        void pendingSetupPromise
+          .then(async () => {
+            if (options?.regenerateMessageId) {
+              await updateMessageContent(uid, convIdSnapshot, assistantMessageId, finalContent);
+              await updateConversation(uid, convIdSnapshot, {
                 lastMessagePreview: finalContent.replace(/\s+/g, ' '),
-              }
-            );
-          }
-        } catch (err) {
-          setErrorBanner(err instanceof Error ? err.message : 'Failed to save assistant reply.');
-        }
+              });
+            } else {
+              await saveMessageAndTouchConversation(
+                uid,
+                convIdSnapshot,
+                { id: assistantMessageId, role: 'assistant', content: finalContent },
+                {
+                  messageCount: finalCount,
+                  lastMessagePreview: finalContent.replace(/\s+/g, ' '),
+                }
+              );
+            }
+          })
+          .catch((err) => {
+            setErrorBanner(err instanceof Error ? err.message : 'Failed to save assistant reply.');
+          });
       }
 
       // Generate concise AI title after first exchange
@@ -1318,12 +1336,14 @@ export default function App() {
                                 <Globe className="h-3.5 w-3.5 text-[var(--sb-teal)]" />
                                 <span>Sources</span>
                               </span>
-                              {msg.sources.slice(0, 4).map((src, i) => {
-                                let host = src.title;
-                                try {
-                                  host = new URL(src.url).hostname.replace(/^www\./, '');
-                                } catch {
-                                  // fallback to title
+                              {msg.sources.slice(0, 5).map((src, i) => {
+                                let host = src.source || src.title;
+                                if (!src.source) {
+                                  try {
+                                    host = new URL(src.url).hostname.replace(/^www\./, '');
+                                  } catch {
+                                    // fallback to title
+                                  }
                                 }
                                 return (
                                   <span key={`${src.url}-${i}`} className="inline-flex items-center gap-2.5">

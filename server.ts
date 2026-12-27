@@ -92,12 +92,16 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
     let searchResults: WebSearchResult[] = [];
 
     if (webEnabled && shouldSearchWeb(latestUserMsg)) {
-      writeEvent({ type: 'status', text: 'Searching the web...' });
-      searchResults = await searchWeb(latestUserMsg, 5);
+      writeEvent({ type: 'status', text: 'Fetching live updates...' });
+      searchResults = await searchWeb(latestUserMsg, 6);
       if (searchResults.length > 0 && !clientClosed) {
         writeEvent({
           type: 'sources',
-          sources: searchResults.map((r) => ({ title: r.title, url: r.url })),
+          sources: searchResults.map((r) => ({
+            title: r.title,
+            url: r.url,
+            ...(r.source ? { source: r.source } : {}),
+          })),
         });
       }
     }

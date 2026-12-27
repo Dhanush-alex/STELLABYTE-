@@ -39,6 +39,7 @@ export interface Conversation {
 export interface WebSource {
   title: string;
   url: string;
+  source?: string;
 }
 
 export interface ChatMessage {
