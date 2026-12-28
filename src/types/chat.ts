@@ -42,6 +42,13 @@ export interface WebSource {
   source?: string;
 }
 
+export interface MessageImage {
+  name: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
+  data: string; // raw base64 without data: prefix
+  dataUrl: string; // data URL for thumbnail preview
+}
+
 export interface ChatMessage {
   id: string;
   ownerId: string;
@@ -54,12 +61,23 @@ export interface ChatMessage {
   statusText?: string;
   sources?: WebSource[];
   followUps?: string[];
+  images?: MessageImage[];
 }
 
-export interface AttachedFile {
-  id: string;
-  name: string;
-  size: number;
-  content: string;
-}
-
+export type AttachedFile =
+  | {
+      kind: 'text';
+      id: string;
+      name: string;
+      size: number;
+      content: string;
+    }
+  | {
+      kind: 'image';
+      id: string;
+      name: string;
+      size: number;
+      mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
+      base64: string;
+      dataUrl: string;
+    };

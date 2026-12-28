@@ -23,7 +23,20 @@ import { CommandPalette } from './components/CommandPalette.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { MarkdownMessage } from './components/MarkdownMessage.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
-import { generateChatTitle, generateFollowUps, streamChatResponse } from './lib/chatApi.ts';
+import {
+  extractMemories,
+  generateChatTitle,
+  generateFollowUps,
+  streamChatResponse,
+} from './lib/chatApi.ts';
+import {
+  buildMemoryContext,
+  clearStoredMemories,
+  loadStoredMemories,
+  mergeNewMemories,
+  saveStoredMemories,
+  type StoredMemoryItem,
+} from './lib/memory.ts';
 import { auth, googleProvider } from './lib/firebase.ts';
 import {
   createConversation,
@@ -54,7 +67,7 @@ import {
   type ThemeMode,
   type ThinkingLevel,
 } from './lib/validation.ts';
-import type { AttachedFile, ChatMessage, Conversation, PromptPreset } from './types/chat.ts';
+import type { AttachedFile, ChatMessage, Conversation, MessageImage, PromptPreset } from './types/chat.ts';
 
 const GUEST_STORAGE_KEY = 'stellabye-guest-state-v1';
 
@@ -137,6 +150,7 @@ export default function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [messagesByConv, setMessagesByConv] = useState<Record<string, ChatMessage[]>>({});
+  const [memories, setMemories] = useState<StoredMemoryItem[]>([]);
   const [savedPresets, setSavedPresets] = useState<PromptPreset[]>([]);
   const [defaultSystemPrompt, setDefaultSystemPrompt] = useState(DEFAULT_SYSTEM_PROMPT);
   const [draftSystemPrompt, setDraftSystemPrompt] = useState(DEFAULT_SYSTEM_PROMPT);
@@ -157,11 +171,14 @@ export default function App() {
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
   const [headerTitleDraft, setHeaderTitleDraft] = useState('');
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
   const promptSyncTimerRef = useRef<number | null>(null);
+  const memoriesRef = useRef<StoredMemoryItem[]>([]);
+  memoriesRef.current = memories;
 
   const activeConversation = useMemo(
     () => conversations.find((c) => c.id === activeConversationId) ?? null,
@@ -222,6 +239,10 @@ export default function App() {
     if (!user) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
+      if (e.key === 'Escape' && lightboxImage) {
+        setLightboxImage(null);
+        return;
+      }
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandPaletteOpen((prev) => !prev);
@@ -236,7 +257,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [user, defaultSystemPrompt]);
+  }, [user, defaultSystemPrompt, lightboxImage]);
 
   // Persist guest state to localStorage when signed out
   useEffect(() => {
@@ -269,6 +290,7 @@ export default function App() {
         const uid = nextUser.uid;
         setMessagesByConv({});
         setActiveConversationId(null);
+        setMemories(loadStoredMemories(uid));
 
         // Load profile, conversations, and saved prompts in parallel without blocking the UI
         void Promise.all([
@@ -289,6 +311,19 @@ export default function App() {
             setTheme(profile.theme);
             setConversations(cloudConvs);
             setSavedPresets(cloudPresets);
+
+            // Quietly pre-warm recent past chat messages for cross-conversation memory recall
+            const recentToWarm = cloudConvs.filter((c) => c.messageCount > 0).slice(0, 3);
+            for (const conv of recentToWarm) {
+              void fetchMessages(uid, conv.id)
+                .then((loaded) => {
+                  if (activeUid !== uid || loaded.length === 0) return;
+                  setMessagesByConv((prev) => (prev[conv.id] ? prev : { ...prev, [conv.id]: loaded }));
+                })
+                .catch(() => {
+                  // ignore background warm-up errors
+                });
+            }
           })
           .catch((err) => {
             if (activeUid !== uid) return;
@@ -304,6 +339,7 @@ export default function App() {
         const guest = loadGuestState();
         setConversations(guest.conversations);
         setMessagesByConv(guest.messagesByConv);
+        setMemories(loadStoredMemories('guest'));
         setSavedPresets(guest.savedPresets);
         setDefaultSystemPrompt(guest.defaultSystemPrompt);
         setDraftSystemPrompt(guest.defaultSystemPrompt);
@@ -562,16 +598,40 @@ export default function App() {
       baseHistory?: ChatMessage[];
       reuseUserMessageId?: string;
       attachedFiles?: AttachedFile[];
+      reusedImages?: MessageImage[];
     }
   ) => {
     const filesToAttach = options?.attachedFiles ?? [];
-    const attachmentBlock = filesToAttach.length
-      ? filesToAttach
+    const textAttachments = filesToAttach.filter(
+      (f): f is Extract<AttachedFile, { kind: 'text' }> => f.kind === 'text'
+    );
+    const imageAttachments = filesToAttach.filter(
+      (f): f is Extract<AttachedFile, { kind: 'image' }> => f.kind === 'image'
+    );
+    const messageImages: MessageImage[] = options?.reusedImages?.length
+      ? options.reusedImages
+      : imageAttachments.map((img) => ({
+          name: img.name,
+          mimeType: img.mimeType,
+          data: img.base64,
+          dataUrl: img.dataUrl,
+        }));
+
+    const attachmentBlock = textAttachments.length
+      ? textAttachments
           .map((f) => `\n\n--- Attached file: ${f.name} ---\n\`\`\`\n${f.content}\n\`\`\``)
           .join('')
       : '';
     const trimmedPrompt = rawPrompt.trim();
-    const promptText = `${trimmedPrompt || (filesToAttach.length ? 'Please analyze the attached file(s).' : '')}${attachmentBlock}`.slice(
+    const defaultPromptForAttachments =
+      messageImages.length > 0
+        ? messageImages.length === 1
+          ? 'What is in this image? Please analyze it clearly.'
+          : 'Please analyze these images clearly.'
+        : textAttachments.length > 0
+          ? 'Please analyze the attached file(s).'
+          : '';
+    const promptText = `${trimmedPrompt || defaultPromptForAttachments}${attachmentBlock}`.slice(
       0,
       VALIDATION_LIMITS.MESSAGE_CONTENT_MAX
     );
@@ -630,16 +690,48 @@ export default function App() {
     const skipUserSave = Boolean(options?.regenerateMessageId || options?.reuseUserMessageId);
     const userMessageId = skipUserSave ? '' : generateSafeId('msg');
     const assistantMessageId = options?.regenerateMessageId ?? generateSafeId('msg');
-    const FAST_HISTORY_WINDOW = 20;
+    const HISTORY_WINDOW = 40;
+    const selectWindow = (list: ChatMessage[]) => {
+      const windowed =
+        list.length <= HISTORY_WINDOW
+          ? list
+          : [...list.slice(0, 2), ...list.slice(-(HISTORY_WINDOW - 2))];
 
-    let historyForApi: { role: 'user' | 'assistant'; content: string }[] = [];
+      // Keep full image data for the latest 3 image-bearing user messages so follow-up questions work without huge payloads
+      const imageMsgIndices: number[] = [];
+      windowed.forEach((m, i) => {
+        if (m.role === 'user' && m.images && m.images.length > 0) {
+          imageMsgIndices.push(i);
+        }
+      });
+      const keepImageSet = new Set(imageMsgIndices.slice(-3));
+
+      return windowed.map((m, i) => ({
+        role: m.role,
+        content: m.content,
+        ...(keepImageSet.has(i) && m.images && m.images.length > 0
+          ? {
+              images: m.images.map((img) => ({
+                name: img.name,
+                mimeType: img.mimeType,
+                data: img.data,
+              })),
+            }
+          : {}),
+      }));
+    };
+
+    let historyForApi: {
+      role: 'user' | 'assistant';
+      content: string;
+      images?: { name?: string; mimeType: MessageImage['mimeType']; data: string }[];
+    }[] = [];
     let updatedCount = existingList.length;
 
     if (options?.regenerateMessageId) {
-      historyForApi = existingList
-        .filter((m) => m.id !== options.regenerateMessageId && !m.isError)
-        .slice(-FAST_HISTORY_WINDOW)
-        .map((m) => ({ role: m.role, content: m.content }));
+      historyForApi = selectWindow(
+        existingList.filter((m) => m.id !== options.regenerateMessageId && !m.isError)
+      );
 
       setMessagesByConv((prev) => ({
         ...prev,
@@ -660,10 +752,7 @@ export default function App() {
         isStreaming: true,
       };
       updatedCount = existingList.length;
-      historyForApi = existingList
-        .filter((m) => !m.isError)
-        .slice(-FAST_HISTORY_WINDOW)
-        .map((m) => ({ role: m.role, content: m.content }));
+      historyForApi = selectWindow(existingList.filter((m) => !m.isError));
 
       setMessagesByConv((prev) => ({
         ...prev,
@@ -677,6 +766,7 @@ export default function App() {
         role: 'user',
         content: promptText,
         createdAtMs: Date.now(),
+        ...(messageImages.length > 0 ? { images: messageImages } : {}),
       };
       const assistantPlaceholder: ChatMessage = {
         id: assistantMessageId,
@@ -689,9 +779,7 @@ export default function App() {
       };
 
       updatedCount = existingList.length + 1;
-      historyForApi = [...existingList.filter((m) => !m.isError), userMsg]
-        .slice(-FAST_HISTORY_WINDOW)
-        .map((m) => ({ role: m.role, content: m.content }));
+      historyForApi = selectWindow([...existingList.filter((m) => !m.isError), userMsg]);
 
       setMessagesByConv((prev) => ({
         ...prev,
@@ -744,12 +832,21 @@ export default function App() {
       }));
     };
 
+    const memoryContext = buildMemoryContext({
+      memories: memoriesRef.current,
+      conversations,
+      messagesByConv,
+      activeConversationId: targetConvId,
+      latestPrompt: promptText,
+    });
+
     try {
       await streamChatResponse({
         messages: historyForApi,
         systemPrompt: currentPrompt,
         thinkingLevel: currentLevel,
         webSearch: webSearchEnabled,
+        memoryContext,
         signal: controller.signal,
         onStatus: (statusText) => {
           setMessagesByConv((prev) => ({
@@ -882,6 +979,20 @@ export default function App() {
             }));
           }
         });
+
+        // Memorize durable facts from this exchange asynchronously (0ms latency impact)
+        if (!options?.regenerateMessageId) {
+          const memoryUid = user?.uid ?? 'guest';
+          const existingFactTexts = memoriesRef.current.map((m) => m.text);
+          void extractMemories(promptText, finalContent, existingFactTexts).then((newFacts) => {
+            if (newFacts.length === 0) return;
+            setMemories((prev) => {
+              const merged = mergeNewMemories(prev, newFacts);
+              saveStoredMemories(memoryUid, merged);
+              return merged;
+            });
+          });
+        }
       }
     } else if (!streamFailed) {
       setMessagesByConv((prev) => ({
@@ -906,6 +1017,7 @@ export default function App() {
     void sendPrompt(precedingUser.content, {
       regenerateMessageId: assistantMsg.id,
       baseHistory: list.slice(0, idx + 1),
+      reusedImages: precedingUser.images,
     });
   };
 
@@ -1264,6 +1376,25 @@ export default function App() {
                         </div>
                       ) : (
                         <>
+                          {msg.images && msg.images.length > 0 ? (
+                            <div className="mb-2 flex max-w-[85%] sm:max-w-[78%] flex-wrap justify-end gap-2">
+                              {msg.images.map((img, imgIdx) => (
+                                <button
+                                  key={`${msg.id}-img-${imgIdx}`}
+                                  type="button"
+                                  onClick={() => setLightboxImage({ src: img.dataUrl, alt: img.name })}
+                                  className="group/img overflow-hidden rounded-xl border border-[var(--sb-border-strong)] bg-[var(--sb-surface)] shadow-[var(--sb-shadow)] transition-transform hover:scale-[1.02] focus:outline-none focus:ring-2 focus:ring-[var(--sb-accent)]"
+                                  title="Click to view full image"
+                                >
+                                  <img
+                                    src={img.dataUrl}
+                                    alt={img.name}
+                                    className="max-h-56 max-w-[260px] object-cover"
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
                           <div className="max-w-[85%] sm:max-w-[78%] rounded-2xl border border-[var(--sb-bubble-user-border)] bg-[var(--sb-bubble-user)] px-4 py-3 text-[15px] leading-relaxed text-[var(--sb-ink)] whitespace-pre-wrap break-words">
                             {msg.content}
                           </div>
@@ -1529,7 +1660,39 @@ export default function App() {
         }}
         onToggleWebSearch={() => setWebSearchEnabled((prev) => !prev)}
         onToggleTheme={handleToggleTheme}
+        memoryCount={memories.length}
+        onClearMemories={() => {
+          const uid = user?.uid ?? 'guest';
+          clearStoredMemories(uid);
+          setMemories([]);
+        }}
       />
+
+      {/* Full-size Photo Lightbox */}
+      {lightboxImage ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Image preview"
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxImage(null)}
+            className="absolute right-4 top-4 flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 transition-colors"
+            aria-label="Close image preview"
+          >
+            <X className="h-5 w-5" />
+          </button>
+          <img
+            src={lightboxImage.src}
+            alt={lightboxImage.alt}
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[88dvh] max-w-[92vw] rounded-2xl border border-white/15 object-contain shadow-2xl"
+          />
+        </div>
+      ) : null}
     </div>
   );
 }

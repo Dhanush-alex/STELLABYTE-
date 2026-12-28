@@ -11,6 +11,7 @@ import {
   followupsRequestSchema,
   formatModelError,
   getCurrentDateLabel,
+  memoryExtractRequestSchema,
   MODEL_ID,
   titleRequestSchema,
 } from './server/chatCore.ts';
@@ -26,7 +27,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '12mb' }));
 
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
@@ -47,7 +48,7 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
     return;
   }
 
-  const { messages, systemPrompt, webSearch } = parsed.data;
+  const { messages, systemPrompt, webSearch, memoryContext } = parsed.data;
   const userCustomPrompt = systemPrompt?.trim();
   const currentDate = getCurrentDateLabel();
 
@@ -87,11 +88,13 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
   };
 
   try {
-    const latestUserMsg = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+    const latestUserEntry = [...messages].reverse().find((m) => m.role === 'user');
+    const latestUserMsg = latestUserEntry?.content ?? '';
+    const latestUserHasImages = Boolean(latestUserEntry?.images && latestUserEntry.images.length > 0);
     const webEnabled = webSearch !== false;
     let searchResults: WebSearchResult[] = [];
 
-    if (webEnabled && shouldSearchWeb(latestUserMsg)) {
+    if (webEnabled && !latestUserHasImages && shouldSearchWeb(latestUserMsg)) {
       writeEvent({ type: 'status', text: 'Fetching live updates...' });
       searchResults = await searchWeb(latestUserMsg, 6);
       if (searchResults.length > 0 && !clientClosed) {
@@ -112,7 +115,8 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
     const resolvedSystemPrompt = buildResolvedSystemPrompt(
       currentDate,
       userCustomPrompt,
-      searchContextBlock
+      searchContextBlock,
+      memoryContext
     );
 
     const interactionInput = buildInteractionInput(messages);
@@ -235,6 +239,62 @@ app.post('/api/chat/followups', async (req: Request, res: Response) => {
       error instanceof Error ? error.message : String(error)
     );
     res.json({ suggestions: [] });
+  }
+});
+
+app.post('/api/chat/memory', async (req: Request, res: Response) => {
+  const parsed = memoryExtractRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ memories: [] });
+    return;
+  }
+
+  try {
+    const ai = createGeminiClient();
+    const { userMessage, assistantMessage, existingMemories = [] } = parsed.data;
+    const context = [
+      existingMemories.length > 0
+        ? `Already remembered facts:\n${existingMemories.map((m) => `- ${m}`).join('\n')}`
+        : 'Already remembered facts: (none)',
+      `Latest user message:\n${userMessage}`,
+      assistantMessage ? `Latest assistant reply:\n${assistantMessage.slice(0, 800)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const interaction = await ai.interactions.create({
+      model: MODEL_ID,
+      input: context,
+      system_instruction:
+        'Extract only durable, useful facts worth remembering about the user across future conversations (e.g., name, role, preferences, ongoing projects, goals, location, tech stack, favorite topics). Do NOT repeat facts already remembered. Do NOT save temporary greetings, trivia, passwords, or secrets. Output 0 to 3 short third-person facts, one per line, plain text, no bullets, no numbering, no quotes. If nothing new is worth remembering, output EXACTLY NONE.',
+      generation_config: { thinking_level: 'minimal' },
+      store: false,
+    });
+
+    const raw = (interaction.output_text ?? '').trim();
+    if (!raw || raw.toUpperCase() === 'NONE') {
+      res.json({ memories: [] });
+      return;
+    }
+
+    const memories = raw
+      .split('\n')
+      .map((line) =>
+        line
+          .replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '')
+          .replace(/^["'`]+|["'`]+$/g, '')
+          .trim()
+      )
+      .filter((line) => line.length >= 6 && line.length <= 200 && line.toUpperCase() !== 'NONE')
+      .slice(0, 3);
+
+    res.json({ memories });
+  } catch (error) {
+    console.error(
+      '[STELLABYTE Y1 memory extract error]:',
+      error instanceof Error ? error.message : String(error)
+    );
+    res.json({ memories: [] });
   }
 });
 

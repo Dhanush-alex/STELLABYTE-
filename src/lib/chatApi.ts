@@ -1,11 +1,18 @@
 import type { WebSource } from '../types/chat.ts';
 import type { ThinkingLevel } from './validation.ts';
 
+export interface StreamChatImage {
+  name?: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
+  data: string;
+}
+
 export interface StreamChatOptions {
-  messages: { role: 'user' | 'assistant'; content: string }[];
+  messages: { role: 'user' | 'assistant'; content: string; images?: StreamChatImage[] }[];
   systemPrompt: string;
   thinkingLevel: ThinkingLevel;
   webSearch: boolean;
+  memoryContext?: string;
   signal: AbortSignal;
   onDelta: (chunk: string) => void;
   onStatus?: (status: string) => void;
@@ -17,6 +24,7 @@ export async function streamChatResponse({
   systemPrompt,
   thinkingLevel,
   webSearch,
+  memoryContext,
   signal,
   onDelta,
   onStatus,
@@ -30,6 +38,7 @@ export async function streamChatResponse({
       systemPrompt,
       thinkingLevel,
       webSearch,
+      ...(memoryContext ? { memoryContext } : {}),
     }),
     signal,
   });
@@ -146,4 +155,31 @@ export async function generateFollowUps(
     return [];
   }
 }
+
+export async function extractMemories(
+  userMessage: string,
+  assistantMessage: string,
+  existingMemories: string[]
+): Promise<string[]> {
+  try {
+    const response = await fetch('/api/chat/memory', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userMessage: userMessage.slice(0, 1500),
+        assistantMessage: assistantMessage.slice(0, 1200),
+        existingMemories: existingMemories.slice(0, 30),
+      }),
+    });
+    if (!response.ok) return [];
+    const data = (await response.json()) as { memories?: unknown };
+    if (!Array.isArray(data.memories)) return [];
+    return data.memories
+      .filter((m): m is string => typeof m === 'string' && m.trim().length >= 6)
+      .slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
 

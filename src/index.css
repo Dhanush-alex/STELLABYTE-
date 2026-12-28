@@ -258,6 +258,25 @@
   animation: stellabye-blink 880ms ease-in-out infinite;
 }
 
+/* Clean math equation rendering harmonizing with Observatory & Sea-Glass palettes */
+.prose-stellabye .katex {
+  font-size: 1.04em;
+  color: var(--sb-ink);
+}
+.prose-stellabye .katex-display {
+  margin: 1rem 0;
+  padding: 0.75rem 1rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--sb-border);
+  background-color: var(--sb-surface);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+.prose-stellabye .katex-display > .katex {
+  white-space: nowrap;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .streaming-cursor {
     animation: none;

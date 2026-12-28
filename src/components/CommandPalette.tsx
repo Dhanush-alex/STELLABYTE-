@@ -5,6 +5,7 @@ import {
   Plus,
   Search,
   Sun,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -22,6 +23,8 @@ interface CommandPaletteProps {
   onSelectConversation: (id: string) => void;
   onToggleWebSearch: () => void;
   onToggleTheme: () => void;
+  memoryCount?: number;
+  onClearMemories?: () => void;
 }
 
 interface PaletteItem {
@@ -44,6 +47,8 @@ export function CommandPalette({
   onSelectConversation,
   onToggleWebSearch,
   onToggleTheme,
+  memoryCount = 0,
+  onClearMemories,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -99,6 +104,20 @@ export function CommandPalette({
       },
     ];
 
+    if (memoryCount > 0 && onClearMemories) {
+      actions.push({
+        id: 'clear-memories',
+        label: 'Clear saved memories',
+        hint: `${memoryCount} saved`,
+        group: 'Actions',
+        icon: <Trash2 className="h-4 w-4 text-rose-400" />,
+        onRun: () => {
+          onClearMemories();
+          onClose();
+        },
+      });
+    }
+
     const convItems: PaletteItem[] = conversations
       .slice(0, 30)
       .map((conv) => ({
@@ -139,6 +158,8 @@ export function CommandPalette({
     onSelectConversation,
     onToggleWebSearch,
     onToggleTheme,
+    memoryCount,
+    onClearMemories,
     onClose,
   ]);
 

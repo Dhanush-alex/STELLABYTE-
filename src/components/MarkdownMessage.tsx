@@ -1,8 +1,32 @@
+import 'katex/dist/katex.min.css';
 import { Check, Copy } from 'lucide-react';
-import { isValidElement, useState, type ReactNode } from 'react';
+import { isValidElement, useMemo, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
+import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+
+/**
+ * Normalizes LaTeX delimiters (\( ... \) and \[ ... \]) to $...$ and $$...$$
+ * outside of fenced and inline code blocks so math formulas always render cleanly.
+ */
+function normalizeMathDelimiters(input: string): string {
+  if (!input.includes('\\(') && !input.includes('\\[')) {
+    return input;
+  }
+
+  // Split by fenced code blocks and inline code spans so code stays untouched
+  const segments = input.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  return segments
+    .map((segment, index) => {
+      if (index % 2 === 1) return segment;
+      return segment
+        .replace(/\\\[([\s\S]*?)\\\]/g, (_match, expr: string) => `$$${expr}$$`)
+        .replace(/\\\(([\s\S]*?)\\\)/g, (_match, expr: string) => `$${expr}$`);
+    })
+    .join('');
+}
 
 function extractText(node: ReactNode): string {
   if (node == null || typeof node === 'boolean') return '';
@@ -64,11 +88,16 @@ interface MarkdownMessageProps {
 }
 
 export function MarkdownMessage({ content, isStreaming }: MarkdownMessageProps) {
+  const normalizedContent = useMemo(() => normalizeMathDelimiters(content), [content]);
+
   return (
     <div className="prose-stellabye">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[
+          [rehypeKatex, { strict: false, throwOnError: false, errorColor: 'currentColor' }],
+          [rehypeHighlight, { detect: true, ignoreMissing: true }],
+        ]}
         components={{
           pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
           a: ({ href, children }) => (
@@ -78,7 +107,7 @@ export function MarkdownMessage({ content, isStreaming }: MarkdownMessageProps) 
           ),
         }}
       >
-        {content}
+        {normalizedContent}
       </ReactMarkdown>
       {isStreaming ? <span className="streaming-cursor" aria-hidden="true" /> : null}
     </div>

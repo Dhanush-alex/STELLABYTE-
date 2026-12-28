@@ -2,6 +2,8 @@ import {
   ArrowUp,
   FileText,
   Globe,
+  ImagePlus,
+  Loader2,
   Mic,
   MicOff,
   Paperclip,
@@ -9,14 +11,15 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { isImageFile, looksBinaryText, processImageFile } from '../lib/imageUtils.ts';
 import { generateSafeId } from '../lib/validation.ts';
 import { getSpeechRecognitionCtor, type SpeechRecognitionLike } from '../lib/speech.ts';
 import type { AttachedFile } from '../types/chat.ts';
 
 const MAX_ATTACHMENTS = 3;
 const MAX_FILE_CHARS = 18000;
-const ACCEPTED_EXTENSIONS =
-  '.txt,.md,.markdown,.csv,.json,.js,.jsx,.ts,.tsx,.py,.html,.css,.sql,.xml,.yaml,.yml,.log,.env.example';
+const ACCEPTED_IMAGE_TYPES = 'image/jpeg,image/png,image/webp,image/gif,image/bmp,image/avif,image/heic,image/heif';
+const ACCEPTED_ALL_TYPES = `${ACCEPTED_IMAGE_TYPES},.jpg,.jpeg,.png,.webp,.gif,.txt,.md,.markdown,.csv,.json,.js,.jsx,.ts,.tsx,.py,.html,.css,.sql,.xml,.yaml,.yml,.log,.env.example`;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -55,11 +58,13 @@ export function ChatComposer({
 }: ChatComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const valueRef = useRef(value);
   valueRef.current = value;
 
   const [isDragging, setIsDragging] = useState(false);
+  const [processingFiles, setProcessingFiles] = useState(false);
   const [listening, setListening] = useState(false);
   const speechSupported = Boolean(getSpeechRecognitionCtor());
 
@@ -76,43 +81,95 @@ export function ChatComposer({
     };
   }, []);
 
-  const readFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+  const readFiles = async (fileList: FileList | File[] | null) => {
+    if (!fileList) return;
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
     const remainingSlots = MAX_ATTACHMENTS - attachments.length;
     if (remainingSlots <= 0) {
-      onAttachmentError?.(`You can attach up to ${MAX_ATTACHMENTS} files per message.`);
+      onAttachmentError?.(`You can attach up to ${MAX_ATTACHMENTS} photos or files per message.`);
       return;
     }
 
-    const picked = Array.from(fileList).slice(0, remainingSlots);
+    const picked = files.slice(0, remainingSlots);
     const added: AttachedFile[] = [];
+    setProcessingFiles(true);
 
-    for (const file of picked) {
-      if (file.size > 2 * 1024 * 1024) {
-        onAttachmentError?.(`"${file.name}" is larger than 2 MB.`);
-        continue;
+    try {
+      for (const file of picked) {
+        if (isImageFile(file)) {
+          try {
+            const processed = await processImageFile(file);
+            added.push(processed);
+          } catch (err) {
+            onAttachmentError?.(
+              err instanceof Error
+                ? err.message
+                : `Could not attach "${file.name}". Please try a JPG, PNG, or WebP photo.`
+            );
+          }
+          continue;
+        }
+
+        if (file.size > 2 * 1024 * 1024) {
+          onAttachmentError?.(`"${file.name}" is larger than 2 MB.`);
+          continue;
+        }
+
+        try {
+          const text = await file.text();
+          if (!text.trim()) continue;
+          if (looksBinaryText(text)) {
+            onAttachmentError?.(
+              `"${file.name}" is a binary file that cannot be read as text. Please attach a photo (JPG, PNG, WebP, GIF) or a text/code file.`
+            );
+            continue;
+          }
+          const truncated =
+            text.length > MAX_FILE_CHARS ? `${text.slice(0, MAX_FILE_CHARS)}\n[...truncated]` : text;
+          added.push({
+            kind: 'text',
+            id: generateSafeId('att'),
+            name: file.name,
+            size: file.size,
+            content: truncated,
+          });
+        } catch {
+          onAttachmentError?.(`Could not read "${file.name}". Please attach a photo or a text/code file.`);
+        }
       }
-      try {
-        const text = await file.text();
-        if (!text.trim()) continue;
-        const truncated =
-          text.length > MAX_FILE_CHARS ? `${text.slice(0, MAX_FILE_CHARS)}\n[...truncated]` : text;
-        added.push({
-          id: generateSafeId('att'),
-          name: file.name,
-          size: file.size,
-          content: truncated,
-        });
-      } catch {
-        onAttachmentError?.(`Could not read "${file.name}". Please attach a text or code file.`);
-      }
+    } finally {
+      setProcessingFiles(false);
     }
 
     if (added.length > 0) {
       onAddAttachments(added);
     }
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (imageInputRef.current) imageInputRef.current.value = '';
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const pastedImages: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) {
+          const ext = item.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+          const named = file.name && file.name !== 'image.png'
+            ? file
+            : new File([file], `pasted-image-${Date.now()}.${ext}`, { type: item.type });
+          pastedImages.push(named);
+        }
+      }
+    }
+    if (pastedImages.length > 0) {
+      e.preventDefault();
+      void readFiles(pastedImages);
     }
   };
 
@@ -164,7 +221,8 @@ export function ChatComposer({
     }
   };
 
-  const canSend = Boolean(value.trim() || attachments.length > 0) && !disabled;
+  const canSend =
+    Boolean(value.trim() || attachments.length > 0) && !disabled && !processingFiles;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -199,40 +257,77 @@ export function ChatComposer({
         }`}
       >
         <input
+          ref={imageInputRef}
+          type="file"
+          multiple
+          accept={ACCEPTED_IMAGE_TYPES}
+          onChange={(e) => void readFiles(e.target.files)}
+          className="hidden"
+          aria-label="Upload photo or image"
+        />
+        <input
           ref={fileInputRef}
           type="file"
           multiple
-          accept={ACCEPTED_EXTENSIONS}
+          accept={ACCEPTED_ALL_TYPES}
           onChange={(e) => void readFiles(e.target.files)}
           className="hidden"
-          aria-label="Attach text or code file"
+          aria-label="Attach photo, text, or code file"
         />
 
-        {/* Attached Files Strip */}
-        {attachments.length > 0 ? (
-          <div className="flex flex-wrap gap-2 px-3.5 pt-3">
-            {attachments.map((file) => (
-              <div
-                key={file.id}
-                className="flex max-w-[220px] items-center gap-2 rounded-lg border border-[var(--sb-border)] bg-[var(--sb-sidebar)] px-2.5 py-1.5 text-xs text-[var(--sb-ink)]"
-              >
-                <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--sb-teal)]" />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate font-medium">{file.name}</div>
-                  <div className="font-mono text-[10px] text-[var(--sb-ink-muted)]">
-                    {formatBytes(file.size)}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onRemoveAttachment(file.id)}
-                  className="shrink-0 rounded p-0.5 text-[var(--sb-ink-muted)] hover:bg-[var(--sb-surface-hover)] hover:text-[var(--sb-ink)]"
-                  aria-label={`Remove ${file.name}`}
+        {/* Attached Photos & Files Strip */}
+        {attachments.length > 0 || processingFiles ? (
+          <div className="flex flex-wrap items-center gap-2 px-3.5 pt-3">
+            {attachments.map((file) =>
+              file.kind === 'image' ? (
+                <div
+                  key={file.id}
+                  className="group relative h-16 w-16 shrink-0 overflow-hidden rounded-xl border border-[var(--sb-border-strong)] bg-[var(--sb-sidebar)]"
                 >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+                  <img
+                    src={file.dataUrl}
+                    alt={file.name}
+                    className="h-full w-full object-cover"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => onRemoveAttachment(file.id)}
+                    className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/70 text-white hover:bg-black transition-colors"
+                    aria-label={`Remove ${file.name}`}
+                    title={`Remove ${file.name}`}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ) : (
+                <div
+                  key={file.id}
+                  className="flex max-w-[220px] items-center gap-2 rounded-lg border border-[var(--sb-border)] bg-[var(--sb-sidebar)] px-2.5 py-1.5 text-xs text-[var(--sb-ink)]"
+                >
+                  <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--sb-teal)]" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-medium">{file.name}</div>
+                    <div className="font-mono text-[10px] text-[var(--sb-ink-muted)]">
+                      {formatBytes(file.size)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveAttachment(file.id)}
+                    className="shrink-0 rounded p-0.5 text-[var(--sb-ink-muted)] hover:bg-[var(--sb-surface-hover)] hover:text-[var(--sb-ink)]"
+                    aria-label={`Remove ${file.name}`}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )
+            )}
+            {processingFiles ? (
+              <div className="flex h-16 items-center gap-2 rounded-xl border border-dashed border-[var(--sb-border-strong)] bg-[var(--sb-sidebar)]/60 px-3 text-xs text-[var(--sb-ink-muted)]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--sb-accent)]" />
+                <span>Preparing...</span>
               </div>
-            ))}
+            ) : null}
           </div>
         ) : null}
 
@@ -241,14 +336,17 @@ export function ChatComposer({
           value={value}
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
           rows={1}
           disabled={disabled}
           placeholder={
             isDragging
-              ? 'Drop your text or code file here...'
+              ? 'Drop your photo, text, or code file here...'
               : listening
                 ? 'Listening... speak your prompt'
-                : 'Ask STELLABYTE Y1 anything...'
+                : attachments.some((a) => a.kind === 'image')
+                  ? 'Ask something about this image...'
+                  : 'Ask STELLABYTE Y1 anything...'
           }
           aria-label="Message STELLABYTE Y1"
           className="custom-scrollbar block max-h-[220px] min-h-[54px] w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[15px] leading-relaxed text-[var(--sb-ink)] placeholder:text-[var(--sb-ink-muted)] focus:outline-none disabled:opacity-60"
@@ -256,12 +354,24 @@ export function ChatComposer({
 
         <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
           <div className="flex items-center gap-0.5 sm:gap-1 min-w-0">
+            {/* Upload Photo / Image Button */}
+            <button
+              type="button"
+              onClick={() => imageInputRef.current?.click()}
+              disabled={attachments.length >= MAX_ATTACHMENTS || disabled || processingFiles}
+              title="Upload photo or image (or paste / drag & drop)"
+              aria-label="Upload photo or image"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--sb-ink-secondary)] hover:bg-[var(--sb-surface-hover)] hover:text-[var(--sb-accent)] disabled:opacity-40 transition-colors"
+            >
+              <ImagePlus className="h-4 w-4" />
+            </button>
+
             {/* Attach File Button */}
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              disabled={attachments.length >= MAX_ATTACHMENTS || disabled}
-              title="Attach text, markdown, CSV, JSON, or code file"
+              disabled={attachments.length >= MAX_ATTACHMENTS || disabled || processingFiles}
+              title="Attach photo, text, markdown, CSV, JSON, or code file"
               aria-label="Attach file"
               className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--sb-ink-secondary)] hover:bg-[var(--sb-surface-hover)] hover:text-[var(--sb-ink)] disabled:opacity-40 transition-colors"
             >

@@ -43,7 +43,7 @@ export default async function handler(
     return;
   }
 
-  const { messages, systemPrompt, webSearch } = parsed.data;
+  const { messages, systemPrompt, webSearch, memoryContext } = parsed.data;
   const userCustomPrompt = systemPrompt?.trim();
   const currentDate = getCurrentDateLabel();
 
@@ -84,11 +84,13 @@ export default async function handler(
   };
 
   try {
-    const latestUserMsg = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+    const latestUserEntry = [...messages].reverse().find((m) => m.role === 'user');
+    const latestUserMsg = latestUserEntry?.content ?? '';
+    const latestUserHasImages = Boolean(latestUserEntry?.images && latestUserEntry.images.length > 0);
     const webEnabled = webSearch !== false;
     let searchResults: WebSearchResult[] = [];
 
-    if (webEnabled && shouldSearchWeb(latestUserMsg)) {
+    if (webEnabled && !latestUserHasImages && shouldSearchWeb(latestUserMsg)) {
       writeEvent({ type: 'status', text: 'Fetching live updates...' });
       searchResults = await searchWeb(latestUserMsg, 6);
       if (searchResults.length > 0 && !clientClosed) {
@@ -109,7 +111,8 @@ export default async function handler(
     const resolvedSystemPrompt = buildResolvedSystemPrompt(
       currentDate,
       userCustomPrompt,
-      searchContextBlock
+      searchContextBlock,
+      memoryContext
     );
 
     const interactionInput = buildInteractionInput(messages);

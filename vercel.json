@@ -12,6 +12,9 @@
     },
     "api/chat/followups.ts": {
       "maxDuration": 30
+    },
+    "api/chat/memory.ts": {
+      "maxDuration": 30
     }
   },
   "rewrites": [
