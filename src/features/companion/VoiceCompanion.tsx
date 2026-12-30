@@ -127,7 +127,9 @@ export function VoiceCompanion({
 
   const abortRef = useRef<AbortController | null>(null);
   const transcriptTimerRef = useRef<number | null>(null);
+  const interimTimerRef = useRef<number | null>(null);
   const pendingUtteranceRef = useRef('');
+  const lastInterimRef = useRef('');
   const emotionResetTimerRef = useRef<number | null>(null);
   const badgeTimerRef = useRef<number | null>(null);
   const onAddReminderRef = useRef(onAddReminder);
@@ -177,7 +179,12 @@ export function VoiceCompanion({
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx({ sampleRate: OUTPUT_SAMPLE_RATE });
+      let ctx: AudioContext;
+      try {
+        ctx = new AudioCtx({ sampleRate: OUTPUT_SAMPLE_RATE });
+      } catch {
+        ctx = new AudioCtx();
+      }
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       analyser.connect(ctx.destination);
@@ -185,7 +192,11 @@ export function VoiceCompanion({
       outputAnalyserRef.current = analyser;
     }
     if (outputAudioCtxRef.current.state === 'suspended') {
-      await outputAudioCtxRef.current.resume().catch(() => undefined);
+      // Never let a suspended mobile AudioContext hang the audio stream forever
+      await Promise.race([
+        outputAudioCtxRef.current.resume().catch(() => undefined),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 600)),
+      ]);
     }
     return outputAudioCtxRef.current;
   }, []);
@@ -236,7 +247,12 @@ export function VoiceCompanion({
       window.clearTimeout(transcriptTimerRef.current);
       transcriptTimerRef.current = null;
     }
+    if (interimTimerRef.current !== null) {
+      window.clearTimeout(interimTimerRef.current);
+      interimTimerRef.current = null;
+    }
     pendingUtteranceRef.current = '';
+    lastInterimRef.current = '';
     if (recognitionRef.current) {
       const rec = recognitionRef.current;
       recognitionRef.current = null;
@@ -312,13 +328,19 @@ export function VoiceCompanion({
   }, []);
 
   const ensureMicPermissionAndMeter = useCallback(async (): Promise<boolean> => {
+    // On mobile browsers (Android Chrome / iOS Safari), keeping a separate
+    // getUserMedia stream open simultaneously can starve SpeechRecognition.
+    const isMobile =
+      typeof navigator !== 'undefined' && /android|iphone|ipad|ipod/i.test(navigator.userAgent);
+    if (isMobile) {
+      return true;
+    }
     if (micStreamRef.current && micAnalyserRef.current) {
       startMicMeterLoop();
       return true;
     }
     if (!navigator.mediaDevices?.getUserMedia) {
-      setErrorText('Microphone access is not available in this browser. You can still type below!');
-      return false;
+      return true;
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -431,6 +453,9 @@ export function VoiceCompanion({
 
       const ctx = await ensureOutputAudioContext();
       if (signal.aborted || mutedRef.current || !openRef.current) return;
+      if (ctx.state !== 'running') {
+        throw new Error('AUDIO_SUSPENDED');
+      }
 
       const buffer = ctx.createBuffer(1, samples.length, OUTPUT_SAMPLE_RATE);
       buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
@@ -594,92 +619,183 @@ export function VoiceCompanion({
         }, 4500);
       };
 
-      try {
-        const res = await fetch('/api/companion/turn', {
+      const sanitizedMessages = history
+        .map((m) => ({ role: m.role, content: m.content.trim().slice(0, 2000) }))
+        .filter((m) => m.content.length > 0);
+
+      let audioSuspended = false;
+
+      const processEvent = (jsonStr: string) => {
+        let evt: {
+          type?: string;
+          reply?: string;
+          text?: string;
+          emotion?: CompanionEmotion;
+          reminder?: { title?: string; dueAtMs?: number };
+          data?: string;
+          message?: string;
+        };
+        try {
+          evt = JSON.parse(jsonStr);
+        } catch {
+          return;
+        }
+
+        if (evt.type === 'emotion' && evt.emotion) {
+          receivedEmotion = evt.emotion;
+          currentReplyEmotionRef.current = receivedEmotion;
+          setReplyEmotion(receivedEmotion);
+        } else if (evt.type === 'transcript' && evt.text) {
+          receivedReply += evt.text;
+          const clean = receivedReply.trimStart();
+          if (clean) {
+            upsertAssistantTranscript(clean, receivedEmotion);
+          }
+        } else if (evt.type === 'reminder' && evt.reminder) {
+          applyReminder(evt.reminder);
+        } else if (evt.type === 'reply' && evt.reply) {
+          receivedReply = evt.reply;
+          receivedEmotion = evt.emotion ?? receivedEmotion;
+          currentReplyEmotionRef.current = receivedEmotion;
+          setReplyEmotion(receivedEmotion);
+          upsertAssistantTranscript(receivedReply, receivedEmotion);
+          if (evt.reminder) applyReminder(evt.reminder);
+        } else if (evt.type === 'audio' && evt.data && !mutedRef.current && !audioSuspended) {
+          receivedAnyAudio = true;
+          const chunk = evt.data;
+          audioChain = audioChain
+            .then(() => schedulePcmChunk(chunk, controller.signal))
+            .catch(() => {
+              audioSuspended = true;
+              audioUnavailable = true;
+            });
+        } else if (evt.type === 'audio_unavailable') {
+          audioUnavailable = true;
+        } else if (evt.type === 'error') {
+          throw new Error(evt.message || 'ORBITS could not reply right now.');
+        }
+      };
+
+      const runChatFallback = async (fbSignal: AbortSignal) => {
+        const chatRes = await fetch('/api/companion/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            messages: history.map((m) => ({ role: m.role, content: m.content })),
+            messages: sanitizedMessages,
             voice: voiceRef.current,
             locale: localeRef.current,
             clientNowMs: Date.now(),
             clientTzOffsetMin: new Date().getTimezoneOffset(),
           }),
-          signal: controller.signal,
+          signal: fbSignal,
         });
-
-        if (!res.ok || !res.body) {
+        if (!chatRes.ok) {
           throw new Error('Could not reach ORBITS right now. Please try again.');
         }
+        const data = (await chatRes.json()) as {
+          reply?: string;
+          emotion?: CompanionEmotion;
+          reminder?: { title?: string; dueAtMs?: number };
+        };
+        const replyText = (data.reply || "I'm right here with you! What's on your mind?").trim();
+        const em = data.emotion ?? 'happy';
+        receivedReply = replyText;
+        receivedEmotion = em;
+        currentReplyEmotionRef.current = em;
+        setReplyEmotion(em);
+        upsertAssistantTranscript(replyText, em);
+        if (data.reminder) applyReminder(data.reminder);
+        if (!mutedRef.current && !fbSignal.aborted) {
+          speakWithBrowserFallback(replyText, em, fbSignal);
+        } else {
+          finishHandledRef.current = false;
+          finishSpeakingAndResume(em);
+        }
+      };
 
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
+      try {
+        let timedOut = false;
+        const firstEventTimer = window.setTimeout(() => {
+          if (!receivedReply && !receivedAnyAudio && !controller.signal.aborted) {
+            timedOut = true;
+            controller.abort();
+          }
+        }, 12_000);
 
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done || controller.signal.aborted) break;
-          buffer += decoder.decode(value, { stream: true });
+        let turnSucceeded = false;
+        try {
+          const res = await fetch('/api/companion/turn', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              messages: sanitizedMessages,
+              voice: voiceRef.current,
+              locale: localeRef.current,
+              clientNowMs: Date.now(),
+              clientTzOffsetMin: new Date().getTimezoneOffset(),
+            }),
+            signal: controller.signal,
+          });
 
-          const parts = buffer.split('\n\n');
-          buffer = parts.pop() ?? '';
+          if (!res.ok || !res.body) {
+            throw new Error('TURN_HTTP_FAILED');
+          }
 
-          for (const part of parts) {
-            const line = part.split('\n').find((l) => l.startsWith('data:'));
-            if (!line) continue;
-            const jsonStr = line.slice(5).trim();
-            if (!jsonStr) continue;
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
 
-            let evt: {
-              type?: string;
-              reply?: string;
-              text?: string;
-              emotion?: CompanionEmotion;
-              reminder?: { title?: string; dueAtMs?: number };
-              data?: string;
-              message?: string;
-            };
-            try {
-              evt = JSON.parse(jsonStr);
-            } catch {
-              continue;
-            }
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done || controller.signal.aborted) break;
+            buffer += decoder.decode(value, { stream: true });
 
-            if (evt.type === 'emotion' && evt.emotion) {
-              receivedEmotion = evt.emotion;
-              currentReplyEmotionRef.current = receivedEmotion;
-              setReplyEmotion(receivedEmotion);
-            } else if (evt.type === 'transcript' && evt.text) {
-              receivedReply += evt.text;
-              upsertAssistantTranscript(receivedReply.trimStart(), receivedEmotion);
-            } else if (evt.type === 'reminder' && evt.reminder) {
-              applyReminder(evt.reminder);
-            } else if (evt.type === 'reply' && evt.reply) {
-              receivedReply = evt.reply;
-              receivedEmotion = evt.emotion ?? receivedEmotion;
-              currentReplyEmotionRef.current = receivedEmotion;
-              setReplyEmotion(receivedEmotion);
-              upsertAssistantTranscript(receivedReply, receivedEmotion);
-              if (evt.reminder) applyReminder(evt.reminder);
-            } else if (evt.type === 'audio' && evt.data && !mutedRef.current) {
-              receivedAnyAudio = true;
-              const chunk = evt.data;
-              audioChain = audioChain.then(() => schedulePcmChunk(chunk, controller.signal));
-            } else if (evt.type === 'audio_unavailable') {
-              audioUnavailable = true;
-            } else if (evt.type === 'error') {
-              throw new Error(evt.message || 'ORBITS could not reply right now.');
+            const parts = buffer.split(/\r?\n\r?\n/);
+            buffer = parts.pop() ?? '';
+
+            for (const part of parts) {
+              const line = part.split(/\r?\n/).find((l) => l.startsWith('data:'));
+              if (!line) continue;
+              const jsonStr = line.slice(5).trim();
+              if (!jsonStr) continue;
+              processEvent(jsonStr);
             }
           }
+
+          if (buffer.trim()) {
+            const line = buffer.split(/\r?\n/).find((l) => l.startsWith('data:'));
+            if (line) {
+              const jsonStr = line.slice(5).trim();
+              if (jsonStr) processEvent(jsonStr);
+            }
+          }
+
+          reader.releaseLock();
+          turnSucceeded = Boolean(receivedReply.trim() || receivedAnyAudio);
+        } catch {
+          turnSucceeded = false;
+        } finally {
+          window.clearTimeout(firstEventTimer);
         }
 
-        reader.releaseLock();
+        if (abortRef.current !== controller) return;
+        if (controller.signal.aborted && !timedOut) return;
+
+        // If native voice stream failed, timed out, or returned nothing, seamlessly use text+voice fallback
+        if (!turnSucceeded) {
+          if (!openRef.current) return;
+          const fallbackController = new AbortController();
+          abortRef.current = fallbackController;
+          await runChatFallback(fallbackController.signal);
+          return;
+        }
+
         await audioChain;
         streamEndedRef.current = true;
 
         if (controller.signal.aborted) return;
 
-        if (!receivedAnyAudio || audioUnavailable) {
+        if (!receivedAnyAudio || audioUnavailable || audioSuspended) {
           if (receivedReply && !mutedRef.current) {
             speakWithBrowserFallback(receivedReply, receivedEmotion, controller.signal);
           } else {
@@ -690,7 +806,7 @@ export function VoiceCompanion({
           finishSpeakingAndResume(receivedEmotion);
         }
       } catch (err) {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted && !openRef.current) return;
         setErrorText(
           err instanceof Error
             ? err.message
@@ -767,10 +883,34 @@ export function VoiceCompanion({
         }
 
         if (interim.trim()) {
-          setInterimTranscript(interim.trim());
+          const cleanInterim = interim.trim();
+          lastInterimRef.current = cleanInterim;
+          setInterimTranscript(
+            pendingUtteranceRef.current
+              ? `${pendingUtteranceRef.current} ${cleanInterim}`.trim()
+              : cleanInterim
+          );
+          if (interimTimerRef.current !== null) {
+            window.clearTimeout(interimTimerRef.current);
+          }
+          // Mobile browsers sometimes leave speech stuck in interim without firing isFinal
+          interimTimerRef.current = window.setTimeout(() => {
+            const combined = `${pendingUtteranceRef.current} ${lastInterimRef.current}`.trim();
+            pendingUtteranceRef.current = '';
+            lastInterimRef.current = '';
+            if (combined && sessionStateRef.current === 'listening') {
+              stopRecognition();
+              void sendUtterance(combined);
+            }
+          }, 1450);
         }
 
         if (finalChunk.trim()) {
+          if (interimTimerRef.current !== null) {
+            window.clearTimeout(interimTimerRef.current);
+            interimTimerRef.current = null;
+          }
+          lastInterimRef.current = '';
           pendingUtteranceRef.current = `${pendingUtteranceRef.current} ${finalChunk}`.trim();
           setInterimTranscript(pendingUtteranceRef.current);
           if (transcriptTimerRef.current !== null) {

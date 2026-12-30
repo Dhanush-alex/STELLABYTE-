@@ -340,7 +340,10 @@ export async function streamNativeVoiceTurn(
     };
   });
 
-  const session = await liveAi.live.connect({
+  let connectTimedOut = false;
+  let connectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const connectPromise = liveAi.live.connect({
     model: COMPANION_LIVE_MODEL,
     config: {
       responseModalities: [Modality.AUDIO],
@@ -355,7 +358,7 @@ export async function streamNativeVoiceTurn(
     },
     callbacks: {
       onmessage: (msg: LiveServerMessage) => {
-        if (isClosed()) {
+        if (isClosed() || connectTimedOut) {
           resolveDone?.();
           return;
         }
@@ -382,6 +385,38 @@ export async function streamNativeVoiceTurn(
       },
     },
   });
+
+  connectPromise
+    .then((lateSession) => {
+      if (connectTimedOut) {
+        try {
+          lateSession.close();
+        } catch {
+          // already closed
+        }
+      }
+    })
+    .catch(() => {
+      // handled by Promise.race below
+    });
+
+  let session: Awaited<typeof connectPromise>;
+  try {
+    session = await Promise.race([
+      connectPromise,
+      new Promise<never>((_, reject) => {
+        connectTimer = setTimeout(() => {
+          connectTimedOut = true;
+          reject(new Error('VOICE_CONNECT_TIMEOUT'));
+        }, 8_000);
+      }),
+    ]);
+  } finally {
+    if (connectTimer) {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+  }
 
   const timeout = setTimeout(() => {
     resolveDone?.();
