@@ -12,19 +12,15 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
 });
 
-function buildNotificationOptions(payload) {
+function buildNotificationOptions(payload, minimal) {
   const id = payload.id || String(Date.now());
   const toneName = payload.toneName || 'ORBITS';
   const body = payload.body || payload.title || 'Reminder from ORBITS';
-  const options = {
+  const base = {
     body,
     icon: DEFAULT_ICON,
     badge: DEFAULT_BADGE,
     tag: `orbit-reminder-${id}`,
-    renotify: true,
-    requireInteraction: true,
-    vibrate: [180, 70, 180, 70, 260],
-    timestamp: payload.dueAtMs || Date.now(),
     data: {
       id,
       title: body,
@@ -33,18 +29,30 @@ function buildNotificationOptions(payload) {
       dueAtMs: payload.dueAtMs || Date.now(),
       url: '/',
     },
+  };
+  if (minimal) return base;
+  return {
+    ...base,
+    renotify: true,
+    requireInteraction: true,
+    vibrate: [180, 70, 180, 70, 260],
+    timestamp: payload.dueAtMs || Date.now(),
     actions: [
       { action: 'snooze', title: 'Snooze 5m' },
       { action: 'done', title: 'Done' },
     ],
   };
-  return options;
 }
 
 async function showOrbitNotification(payload) {
   const toneName = payload.toneName || 'Bright';
   const title = payload.heading || `ORBITS · ${toneName}`;
-  await self.registration.showNotification(title, buildNotificationOptions(payload));
+  try {
+    await self.registration.showNotification(title, buildNotificationOptions(payload, false));
+  } catch {
+    // Fallback for browsers (e.g. iOS Safari / older mobile WebKit) that reject actions/vibrate options
+    await self.registration.showNotification(title, buildNotificationOptions(payload, true));
+  }
 }
 
 async function notifyClients(message) {
@@ -67,7 +75,6 @@ function scheduleReminder(rem) {
   clearScheduled(rem.id);
 
   const delay = rem.dueAtMs - Date.now();
-  // Only schedule reminders due within 24h in SW memory to avoid 32-bit setTimeout overflow
   if (delay <= -5000 || delay > 24 * 60 * 60 * 1000) return;
 
   const waitMs = Math.max(0, delay);
@@ -118,7 +125,7 @@ self.addEventListener('message', (event) => {
   }
 });
 
-// Real Web Push handler (supports future server-side VAPID push delivery too)
+// Real W3C Web Push handler (delivers to phone lock screen even when browser is closed)
 self.addEventListener('push', (event) => {
   let payload = {};
   if (event.data) {
@@ -128,7 +135,18 @@ self.addEventListener('push', (event) => {
       payload = { body: event.data.text() };
     }
   }
-  event.waitUntil(showOrbitNotification(payload));
+  event.waitUntil(
+    showOrbitNotification(payload).then(() => {
+      if (payload.id) {
+        return notifyClients({
+          type: 'ORBIT_REMINDER_ACTION',
+          action: 'fired',
+          id: payload.id,
+        });
+      }
+      return undefined;
+    })
+  );
 });
 
 self.addEventListener('notificationclick', (event) => {
@@ -147,13 +165,38 @@ self.addEventListener('notificationclick', (event) => {
       dueAtMs: newDueAtMs,
     });
     event.waitUntil(
-      notifyClients({
-        type: 'ORBIT_REMINDER_ACTION',
-        action: 'snooze',
-        id: data.id,
-        minutes: 5,
-        dueAtMs: newDueAtMs,
-      })
+      (async () => {
+        try {
+          if (self.registration.pushManager) {
+            const sub = await self.registration.pushManager.getSubscription();
+            if (sub) {
+              await fetch('/api/push/schedule', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  subscription: sub.toJSON(),
+                  reminder: {
+                    id: data.id,
+                    title: data.title,
+                    toneName: data.toneName,
+                    voiceId: data.voiceId,
+                    dueAtMs: newDueAtMs,
+                  },
+                }),
+              });
+            }
+          }
+        } catch {
+          // ignore network error
+        }
+        await notifyClients({
+          type: 'ORBIT_REMINDER_ACTION',
+          action: 'snooze',
+          id: data.id,
+          minutes: 5,
+          dueAtMs: newDueAtMs,
+        });
+      })()
     );
     return;
   }
@@ -161,11 +204,22 @@ self.addEventListener('notificationclick', (event) => {
   if (action === 'done' && data.id) {
     clearScheduled(data.id);
     event.waitUntil(
-      notifyClients({
-        type: 'ORBIT_REMINDER_ACTION',
-        action: 'done',
-        id: data.id,
-      })
+      (async () => {
+        try {
+          await fetch('/api/push/cancel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: data.id }),
+          });
+        } catch {
+          // ignore
+        }
+        await notifyClients({
+          type: 'ORBIT_REMINDER_ACTION',
+          action: 'done',
+          id: data.id,
+        });
+      })()
     );
     return;
   }

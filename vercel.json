@@ -24,6 +24,21 @@
     },
     "api/companion/turn.ts": {
       "maxDuration": 60
+    },
+    "api/push/config.ts": {
+      "maxDuration": 15
+    },
+    "api/push/subscribe.ts": {
+      "maxDuration": 15
+    },
+    "api/push/schedule.ts": {
+      "maxDuration": 15
+    },
+    "api/push/cancel.ts": {
+      "maxDuration": 15
+    },
+    "api/push/test.ts": {
+      "maxDuration": 15
     }
   },
   "headers": [

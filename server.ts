@@ -31,6 +31,19 @@ import {
   streamNativeVoiceTurn,
   synthesizeCompanionSpeech,
 } from './server/companionCore.ts';
+import {
+  cancelPushReminder,
+  cancelPushRequestSchema,
+  getVapidPublicKey,
+  isVapidFromEnv,
+  pushSubscriptionSchema,
+  schedulePushReminder,
+  schedulePushRequestSchema,
+  sendImmediatePush,
+  startPushScheduler,
+  testPushRequestSchema,
+  upsertSubscription,
+} from './server/pushCore.ts';
 import { VALIDATION_LIMITS } from './src/lib/validation.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -446,6 +459,69 @@ app.post('/api/companion/turn', async (req: Request, res: Response) => {
   }
 });
 
+app.get('/api/push/config', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    enabled: true,
+    publicKey: getVapidPublicKey(),
+    persistent: isVapidFromEnv(),
+  });
+});
+
+app.post('/api/push/subscribe', (req: Request, res: Response) => {
+  const parsed = pushSubscriptionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ code: 'INVALID_REQUEST', message: 'Invalid push subscription.' });
+    return;
+  }
+  upsertSubscription(parsed.data);
+  res.json({ ok: true });
+});
+
+app.post('/api/push/schedule', (req: Request, res: Response) => {
+  const parsed = schedulePushRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ code: 'INVALID_REQUEST', message: 'Invalid scheduled push payload.' });
+    return;
+  }
+  schedulePushReminder(parsed.data.subscription, parsed.data.reminder);
+  res.json({ ok: true });
+});
+
+app.post('/api/push/cancel', (req: Request, res: Response) => {
+  const parsed = cancelPushRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ code: 'INVALID_REQUEST', message: 'Invalid reminder id.' });
+    return;
+  }
+  cancelPushReminder(parsed.data.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/push/test', async (req: Request, res: Response) => {
+  const parsed = testPushRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ code: 'INVALID_REQUEST', message: 'Invalid push test payload.' });
+    return;
+  }
+  const result = await sendImmediatePush(parsed.data.subscription, {
+    id: `test-${Date.now()}`,
+    title: parsed.data.title || 'Take a quick breath & sip some water!',
+    toneName: parsed.data.toneName || 'Bright',
+    voiceId: parsed.data.voiceId || 'Zephyr',
+    dueAtMs: Date.now(),
+  });
+  if (!result.ok) {
+    res.status(result.statusCode === 410 || result.statusCode === 404 ? 410 : 502).json({
+      ok: false,
+      code: 'PUSH_FAILED',
+      message: result.error,
+    });
+    return;
+  }
+  res.json({ ok: true });
+});
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 
@@ -468,6 +544,7 @@ async function startServer() {
 
   const port = Number(process.env.PORT) || 3000;
   app.listen(port, '0.0.0.0', () => {
+    startPushScheduler();
     console.log(`STELLABYTE Y1 server listening on http://localhost:${port}`);
   });
 }

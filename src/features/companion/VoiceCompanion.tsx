@@ -23,6 +23,7 @@ import {
   formatReminderClock,
   requestBrowserNotificationPermission,
   type OrbitReminder,
+  type PhonePushStatus,
 } from './reminderStore.ts';
 import {
   COMPANION_LOCALE_OPTIONS,
@@ -40,7 +41,7 @@ interface VoiceCompanionProps {
   reminders: OrbitReminder[];
   onAddReminder: (title: string, dueAtMs: number, voiceId: CompanionVoiceId) => void;
   onDeleteReminder: (id: string) => void;
-  onPreviewNotification: (voiceId: CompanionVoiceId) => void;
+  onPreviewNotification: (voiceId: CompanionVoiceId) => Promise<PhonePushStatus>;
 }
 
 type SessionState = 'idle' | 'listening' | 'thinking' | 'speaking';

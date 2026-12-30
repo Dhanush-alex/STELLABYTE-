@@ -2,13 +2,16 @@ import { AlarmClock, Bell, BellRing, Plus, Sparkles, Trash2, X } from 'lucide-re
 import { useEffect, useState } from 'react';
 import type { CompanionVoiceOption } from './companionTypes.ts';
 import {
+  ensurePhonePushSubscription,
   formatReminderClock,
   formatReminderCountdown,
   getBrowserNotificationPermission,
+  isInsideIframe,
   isIOSDevice,
   isStandalonePWA,
   requestBrowserNotificationPermission,
   type OrbitReminder,
+  type PhonePushStatus,
 } from './reminderStore.ts';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -23,7 +26,7 @@ interface OrbitRemindersDrawerProps {
   reminders: OrbitReminder[];
   onAddReminder: (title: string, dueAtMs: number) => void;
   onDeleteReminder: (id: string) => void;
-  onPreviewNotification: () => void;
+  onPreviewNotification: () => Promise<PhonePushStatus>;
 }
 
 const QUICK_DELAYS = [
@@ -52,9 +55,12 @@ export function OrbitRemindersDrawer({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [showIosHint, setShowIosHint] = useState(false);
+  const [pushStatus, setPushStatus] = useState<PhonePushStatus | null>(null);
+  const [testingPush, setTestingPush] = useState(false);
 
   const isIos = isIOSDevice();
   const isStandalone = isStandalonePWA();
+  const inIframe = isInsideIframe();
 
   useEffect(() => {
     const onBeforeInstall = (e: Event) => {
@@ -72,10 +78,14 @@ export function OrbitRemindersDrawer({
 
   useEffect(() => {
     if (!open) return;
-    setPermission(getBrowserNotificationPermission());
+    const perm = getBrowserNotificationPermission();
+    setPermission(perm);
+    if (perm === 'granted' && !inIframe) {
+      void ensurePhonePushSubscription();
+    }
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [open]);
+  }, [open, inIframe]);
 
   if (!open) return null;
 
@@ -100,13 +110,62 @@ export function OrbitRemindersDrawer({
     setTitle('');
     setCustomTime('');
     if (permission === 'default') {
-      void requestBrowserNotificationPermission().then(setPermission);
+      void requestBrowserNotificationPermission().then((next) => {
+        setPermission(next);
+        if (next === 'granted') {
+          void ensurePhonePushSubscription().then((sub) => {
+            if (!sub.ok && sub.error) {
+              setPushStatus({ ok: false, message: sub.error });
+            }
+          });
+        }
+      });
     }
   };
 
   const handleEnablePush = async () => {
+    setPushStatus(null);
+    if (inIframe) {
+      setPushStatus({
+        ok: false,
+        message: 'Open this app directly on your phone (outside the preview frame) to allow notifications.',
+      });
+      return;
+    }
     const next = await requestBrowserNotificationPermission();
     setPermission(next);
+    if (next === 'granted') {
+      const sub = await ensurePhonePushSubscription();
+      if (sub.ok) {
+        setPushStatus({
+          ok: true,
+          channel: 'push',
+          message: 'Phone push connected! Tap Test phone to verify.',
+        });
+      } else {
+        setPushStatus({
+          ok: false,
+          message: sub.error || 'Allowed in browser, but push subscription could not connect.',
+        });
+      }
+    } else if (next === 'denied') {
+      setPushStatus({
+        ok: false,
+        message: 'Blocked by browser. Open Site Settings → Notifications → Allow.',
+      });
+    }
+  };
+
+  const handleTestPhone = async () => {
+    setTestingPush(true);
+    setPushStatus(null);
+    try {
+      const result = await onPreviewNotification();
+      setPermission(getBrowserNotificationPermission());
+      setPushStatus(result);
+    } finally {
+      setTestingPush(false);
+    }
   };
 
   return (
@@ -268,14 +327,29 @@ export function OrbitRemindersDrawer({
               ) : null}
               <button
                 type="button"
-                onClick={onPreviewNotification}
-                className="inline-flex items-center gap-1 rounded-full border border-white/15 px-2.5 py-1 text-[11px] font-medium hover:bg-white/12 transition-colors"
+                onClick={() => void handleTestPhone()}
+                disabled={testingPush}
+                className="inline-flex items-center gap-1 rounded-full border border-white/15 px-2.5 py-1 text-[11px] font-medium hover:bg-white/12 disabled:opacity-50 transition-colors"
               >
                 <Sparkles className="h-3 w-3" style={{ color: activeVoice.palette.chip }} />
-                <span>Preview</span>
+                <span>{testingPush ? 'Sending...' : 'Test phone'}</span>
               </button>
             </div>
           </div>
+          {pushStatus ? (
+            <p
+              className={`text-[11px] leading-relaxed ${
+                pushStatus.ok ? 'text-emerald-300' : 'text-amber-300'
+              }`}
+            >
+              {pushStatus.message}
+            </p>
+          ) : null}
+          {inIframe ? (
+            <p className="text-[11px] leading-relaxed text-amber-300/90">
+              Preview frame blocks phone notifications. Open the app URL directly on your phone.
+            </p>
+          ) : null}
           {showIosHint && !isStandalone && isIos ? (
             <p className="text-[11px] leading-relaxed text-white/70">
               Tap <strong>Share</strong> in Safari, then <strong>Add to Home Screen</strong>, and open from there to receive phone notifications.

@@ -6,3 +6,5 @@ coverage/
 *.log
 .env*
 !.env.example
+.orbit-push-keys.json
+.orbit-push-store.json

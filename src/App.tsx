@@ -26,13 +26,17 @@ import { Sidebar } from './components/Sidebar.tsx';
 import { OrbitNotificationBanner } from './features/companion/OrbitNotificationBanner.tsx';
 import { VoiceCompanion } from './features/companion/VoiceCompanion.tsx';
 import {
+  cancelServerPushReminder,
   createOrbitReminder,
   loadOrbitReminders,
   playReminderChime,
   saveOrbitReminders,
+  scheduleServerPushReminder,
   sendBrowserPushNotification,
+  sendPhoneNotificationWithStatus,
   syncRemindersWithServiceWorker,
   type OrbitReminder,
+  type PhonePushStatus,
 } from './features/companion/reminderStore.ts';
 import type { CompanionVoiceId } from './features/companion/companionTypes.ts';
 import {
@@ -319,33 +323,45 @@ export default function App() {
     (title: string, dueAtMs: number, voiceId: CompanionVoiceId) => {
       const next = createOrbitReminder({ title, dueAtMs, voiceId });
       setOrbitReminders((prev) => [next, ...prev].slice(0, 50));
+      scheduleServerPushReminder(next);
     },
     []
   );
 
   const handleDeleteOrbitReminder = useCallback((id: string) => {
+    cancelServerPushReminder(id);
     setOrbitReminders((prev) => prev.filter((r) => r.id !== id));
     setActiveOrbitAlerts((prev) => prev.filter((a) => a.id !== id));
   }, []);
 
   const handleSnoozeOrbitAlert = useCallback((id: string, minutes: number) => {
     const newDue = Date.now() + minutes * 60_000;
+    const matched = orbitRemindersRef.current.find((r) => r.id === id);
+    if (matched) {
+      scheduleServerPushReminder({ ...matched, dueAtMs: newDue, fired: false });
+    }
     setActiveOrbitAlerts((prev) => prev.filter((a) => a.id !== id));
     setOrbitReminders((prev) =>
       prev.map((r) => (r.id === id ? { ...r, dueAtMs: newDue, fired: false } : r))
     );
   }, []);
 
-  const handlePreviewOrbitNotification = useCallback((voiceId: CompanionVoiceId) => {
-    const sample = createOrbitReminder({
-      title: 'Take a quick breath & sip some water!',
-      dueAtMs: Date.now(),
-      voiceId,
-    });
-    playReminderChime();
-    sendBrowserPushNotification(sample);
-    setActiveOrbitAlerts((prev) => [sample, ...prev].slice(0, 4));
-  }, []);
+  const handlePreviewOrbitNotification = useCallback(
+    async (voiceId: CompanionVoiceId): Promise<PhonePushStatus> => {
+      const sample = createOrbitReminder({
+        title: 'Take a quick breath & sip some water!',
+        dueAtMs: Date.now(),
+        voiceId,
+      });
+      playReminderChime();
+      setActiveOrbitAlerts((prev) => [sample, ...prev].slice(0, 4));
+      return sendPhoneNotificationWithStatus(sample, {
+        preferServerPush: true,
+        requestPermission: true,
+      });
+    },
+    []
+  );
 
   // Global keyboard shortcuts (Cmd/Ctrl+K command palette, Cmd/Ctrl+Shift+O new chat)
   useEffect(() => {
