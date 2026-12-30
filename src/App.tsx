@@ -23,7 +23,17 @@ import { CommandPalette } from './components/CommandPalette.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { MarkdownMessage } from './components/MarkdownMessage.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
+import { OrbitNotificationBanner } from './features/companion/OrbitNotificationBanner.tsx';
 import { VoiceCompanion } from './features/companion/VoiceCompanion.tsx';
+import {
+  createOrbitReminder,
+  loadOrbitReminders,
+  playReminderChime,
+  saveOrbitReminders,
+  sendBrowserPushNotification,
+  type OrbitReminder,
+} from './features/companion/reminderStore.ts';
+import type { CompanionVoiceId } from './features/companion/companionTypes.ts';
 import {
   extractMemories,
   generateChatTitle,
@@ -174,6 +184,8 @@ export default function App() {
   const [headerTitleDraft, setHeaderTitleDraft] = useState('');
   const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
   const [companionOpen, setCompanionOpen] = useState(false);
+  const [orbitReminders, setOrbitReminders] = useState<OrbitReminder[]>(() => loadOrbitReminders());
+  const [activeOrbitAlerts, setActiveOrbitAlerts] = useState<OrbitReminder[]>([]);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -234,6 +246,68 @@ export default function App() {
         window.speechSynthesis.cancel();
       }
     };
+  }, []);
+
+  // Global ORBITS reminder scheduler (fires fancy notifications even outside ORBITS)
+  const orbitRemindersRef = useRef<OrbitReminder[]>(orbitReminders);
+  orbitRemindersRef.current = orbitReminders;
+
+  useEffect(() => {
+    saveOrbitReminders(orbitReminders);
+  }, [orbitReminders]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const due = orbitRemindersRef.current.filter((r) => !r.fired && r.dueAtMs <= now);
+      if (due.length === 0) return;
+
+      const dueIds = new Set(due.map((d) => d.id));
+      due.forEach((rem) => {
+        playReminderChime();
+        sendBrowserPushNotification(rem);
+      });
+      setOrbitReminders((prev) =>
+        prev.map((r) => (dueIds.has(r.id) ? { ...r, fired: true } : r))
+      );
+      setActiveOrbitAlerts((alerts) => {
+        const existingIds = new Set(alerts.map((a) => a.id));
+        return [...due.filter((d) => !existingIds.has(d.id)), ...alerts].slice(0, 4);
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const handleAddOrbitReminder = useCallback(
+    (title: string, dueAtMs: number, voiceId: CompanionVoiceId) => {
+      const next = createOrbitReminder({ title, dueAtMs, voiceId });
+      setOrbitReminders((prev) => [next, ...prev].slice(0, 50));
+    },
+    []
+  );
+
+  const handleDeleteOrbitReminder = useCallback((id: string) => {
+    setOrbitReminders((prev) => prev.filter((r) => r.id !== id));
+    setActiveOrbitAlerts((prev) => prev.filter((a) => a.id !== id));
+  }, []);
+
+  const handleSnoozeOrbitAlert = useCallback((id: string, minutes: number) => {
+    const newDue = Date.now() + minutes * 60_000;
+    setActiveOrbitAlerts((prev) => prev.filter((a) => a.id !== id));
+    setOrbitReminders((prev) =>
+      prev.map((r) => (r.id === id ? { ...r, dueAtMs: newDue, fired: false } : r))
+    );
+  }, []);
+
+  const handlePreviewOrbitNotification = useCallback((voiceId: CompanionVoiceId) => {
+    const sample = createOrbitReminder({
+      title: 'Take a quick breath & sip some water!',
+      dueAtMs: Date.now(),
+      voiceId,
+    });
+    playReminderChime();
+    sendBrowserPushNotification(sample);
+    setActiveOrbitAlerts((prev) => [sample, ...prev].slice(0, 4));
   }, []);
 
   // Global keyboard shortcuts (Cmd/Ctrl+K command palette, Cmd/Ctrl+Shift+O new chat)
@@ -1260,15 +1334,15 @@ export default function App() {
               type="button"
               onClick={() => setCompanionOpen(true)}
               className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[var(--sb-ink-secondary)] hover:bg-[var(--sb-surface-hover)] hover:text-[var(--sb-ink)] transition-colors whitespace-nowrap"
-              title="Open Live Voice Dot Companion"
-              aria-label="Open Live Voice Dot Companion"
+              title="Open ORBITS"
+              aria-label="Open ORBITS"
             >
               <span className="flex items-center gap-0.5" aria-hidden="true">
                 <span className="h-1.5 w-1.5 rounded-full bg-[#addaff]" />
                 <span className="h-2 w-2 rounded-full bg-[#f8c6e2]" />
                 <span className="h-1.5 w-1.5 rounded-full bg-[#b6ebda]" />
               </span>
-              <span className="hidden sm:inline">Voice</span>
+              <span className="hidden sm:inline tracking-wide">ORBITS</span>
             </button>
             <button
               type="button"
@@ -1710,8 +1784,22 @@ export default function App() {
         </div>
       ) : null}
 
-      {/* Isolated Live Voice Dot Companion */}
-      <VoiceCompanion open={companionOpen} onClose={() => setCompanionOpen(false)} />
+      {/* Isolated ORBITS Live Voice Companion */}
+      <VoiceCompanion
+        open={companionOpen}
+        onClose={() => setCompanionOpen(false)}
+        reminders={orbitReminders}
+        onAddReminder={handleAddOrbitReminder}
+        onDeleteReminder={handleDeleteOrbitReminder}
+        onPreviewNotification={handlePreviewOrbitNotification}
+      />
+
+      {/* Global Fancy ORBITS Push Notification Banner */}
+      <OrbitNotificationBanner
+        alerts={activeOrbitAlerts}
+        onDismiss={(id) => setActiveOrbitAlerts((prev) => prev.filter((a) => a.id !== id))}
+        onSnooze={handleSnoozeOrbitAlert}
+      />
     </div>
   );
 }

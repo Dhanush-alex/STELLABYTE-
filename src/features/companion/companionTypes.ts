@@ -28,8 +28,8 @@ export interface CompanionVoiceOption {
 export const COMPANION_VOICE_OPTIONS: CompanionVoiceOption[] = [
   {
     id: 'Zephyr',
-    name: 'Pip',
-    tagline: 'Bright & breezy',
+    name: 'Bright',
+    tagline: 'Upbeat & crisp',
     palette: {
       primary: [173, 218, 255], // pastel sky blue
       secondary: [189, 240, 224], // pastel mint
@@ -41,8 +41,8 @@ export const COMPANION_VOICE_OPTIONS: CompanionVoiceOption[] = [
   },
   {
     id: 'Puck',
-    name: 'Milo',
-    tagline: 'Playful & bubbly',
+    name: 'Playful',
+    tagline: 'Clever & lively',
     palette: {
       primary: [255, 210, 179], // pastel peach
       secondary: [255, 236, 179], // buttercream yellow
@@ -54,8 +54,8 @@ export const COMPANION_VOICE_OPTIONS: CompanionVoiceOption[] = [
   },
   {
     id: 'Kore',
-    name: 'Lulu',
-    tagline: 'Warm & gentle',
+    name: 'Warm',
+    tagline: 'Gentle & caring',
     palette: {
       primary: [248, 198, 226], // pastel blush
       secondary: [216, 198, 255], // soft lavender
@@ -67,8 +67,8 @@ export const COMPANION_VOICE_OPTIONS: CompanionVoiceOption[] = [
   },
   {
     id: 'Fenrir',
-    name: 'Bobo',
-    tagline: 'Calm & cozy',
+    name: 'Calm',
+    tagline: 'Cozy & steady',
     palette: {
       primary: [182, 235, 218], // seafoam pastel
       secondary: [190, 218, 250], // soft periwinkle

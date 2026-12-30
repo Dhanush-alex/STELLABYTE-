@@ -1,5 +1,6 @@
 import './companion.css';
 import {
+  Bell,
   Keyboard,
   Mic,
   MicOff,
@@ -17,6 +18,12 @@ import {
   type SpeechRecognitionLike,
 } from '../../lib/speech.ts';
 import { DotCharacter } from './DotCharacter.tsx';
+import { OrbitRemindersDrawer } from './OrbitRemindersDrawer.tsx';
+import {
+  formatReminderClock,
+  requestBrowserNotificationPermission,
+  type OrbitReminder,
+} from './reminderStore.ts';
 import {
   COMPANION_LOCALE_OPTIONS,
   COMPANION_VOICE_OPTIONS,
@@ -30,21 +37,43 @@ import {
 interface VoiceCompanionProps {
   open: boolean;
   onClose: () => void;
+  reminders: OrbitReminder[];
+  onAddReminder: (title: string, dueAtMs: number, voiceId: CompanionVoiceId) => void;
+  onDeleteReminder: (id: string) => void;
+  onPreviewNotification: (voiceId: CompanionVoiceId) => void;
 }
 
 type SessionState = 'idle' | 'listening' | 'thinking' | 'speaking';
 
-function base64ToBlobUrl(base64: string, mimeType: string): string {
+const OUTPUT_SAMPLE_RATE = 24000;
+
+/**
+ * Decodes headerless raw 24kHz 16-bit little-endian PCM (base64) into Float32 samples.
+ */
+function decodePcm16Base64(base64: string): Float32Array {
   const binary = window.atob(base64);
   const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binary.charCodeAt(i);
+  const usableBytes = len - (len % 2);
+  const view = new DataView(new ArrayBuffer(usableBytes));
+  for (let i = 0; i < usableBytes; i++) {
+    view.setUint8(i, binary.charCodeAt(i));
   }
-  return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+  const sampleCount = usableBytes / 2;
+  const floats = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    floats[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  return floats;
 }
 
-export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
+export function VoiceCompanion({
+  open,
+  onClose,
+  reminders,
+  onAddReminder,
+  onDeleteReminder,
+  onPreviewNotification,
+}: VoiceCompanionProps) {
   const [voiceId, setVoiceId] = useState<CompanionVoiceId>('Zephyr');
   const [locale, setLocale] = useState<CompanionLocale>('en-US');
   const [sessionState, setSessionState] = useState<SessionState>('idle');
@@ -58,6 +87,8 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
   const [textDraft, setTextDraft] = useState('');
   const [errorText, setErrorText] = useState<string | null>(null);
   const [characterSize, setCharacterSize] = useState(320);
+  const [remindersOpen, setRemindersOpen] = useState(false);
+  const [reminderBadgeText, setReminderBadgeText] = useState<string | null>(null);
 
   // Refs to avoid stale closures inside audio / recognition callbacks
   const voiceRef = useRef(voiceId);
@@ -76,22 +107,30 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
   messagesRef.current = messages;
   openRef.current = open;
 
+  // Mic capture refs
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const micAudioCtxRef = useRef<AudioContext | null>(null);
   const micAnalyserRef = useRef<AnalyserNode | null>(null);
   const micRafRef = useRef<number | null>(null);
 
-  const outputAudioRef = useRef<HTMLAudioElement | null>(null);
-  const outputUrlRef = useRef<string | null>(null);
+  // Gapless streaming PCM output refs
   const outputAudioCtxRef = useRef<AudioContext | null>(null);
   const outputAnalyserRef = useRef<AnalyserNode | null>(null);
   const outputRafRef = useRef<number | null>(null);
+  const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const nextStartTimeRef = useRef(0);
+  const streamEndedRef = useRef(true);
+  const finishHandledRef = useRef(false);
+  const currentReplyEmotionRef = useRef<CompanionEmotion>('happy');
 
   const abortRef = useRef<AbortController | null>(null);
   const transcriptTimerRef = useRef<number | null>(null);
   const pendingUtteranceRef = useRef('');
   const emotionResetTimerRef = useRef<number | null>(null);
+  const badgeTimerRef = useRef<number | null>(null);
+  const onAddReminderRef = useRef(onAddReminder);
+  onAddReminderRef.current = onAddReminder;
 
   const speechRecSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
 
@@ -132,23 +171,42 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
     return () => window.removeEventListener('resize', updateSize);
   }, []);
 
+  const ensureOutputAudioContext = useCallback(async () => {
+    if (!outputAudioCtxRef.current) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx({ sampleRate: OUTPUT_SAMPLE_RATE });
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.connect(ctx.destination);
+      outputAudioCtxRef.current = ctx;
+      outputAnalyserRef.current = analyser;
+    }
+    if (outputAudioCtxRef.current.state === 'suspended') {
+      await outputAudioCtxRef.current.resume().catch(() => undefined);
+    }
+    return outputAudioCtxRef.current;
+  }, []);
+
   const stopOutputPlayback = useCallback(() => {
+    streamEndedRef.current = true;
+    finishHandledRef.current = true;
     if (outputRafRef.current !== null) {
       window.cancelAnimationFrame(outputRafRef.current);
       outputRafRef.current = null;
     }
-    if (outputAudioRef.current) {
+    for (const src of activeSourcesRef.current) {
+      src.onended = null;
       try {
-        outputAudioRef.current.pause();
-        outputAudioRef.current.currentTime = 0;
+        src.stop();
+        src.disconnect();
       } catch {
-        // ignore audio reset issues
+        // already stopped
       }
     }
-    if (outputUrlRef.current) {
-      URL.revokeObjectURL(outputUrlRef.current);
-      outputUrlRef.current = null;
-    }
+    activeSourcesRef.current.clear();
+    nextStartTimeRef.current = 0;
     if (isSpeechSynthesisSupported()) {
       window.speechSynthesis.cancel();
     }
@@ -210,7 +268,6 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
       outputAudioCtxRef.current = null;
     }
     outputAnalyserRef.current = null;
-    outputAudioRef.current = null;
     setSessionState('idle');
     setReplyEmotion('idle');
     setAudioLevel(0);
@@ -302,58 +359,136 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
     }
   }, [startMicMeterLoop]);
 
-  const finishSpeakingAndResume = useCallback(
-    (finalEmotion: CompanionEmotion, restartListening: () => void) => {
-      if (!openRef.current) return;
-      setAudioLevel(0);
-      setReplyEmotion(finalEmotion);
-      if (emotionResetTimerRef.current !== null) {
-        window.clearTimeout(emotionResetTimerRef.current);
-      }
-      emotionResetTimerRef.current = window.setTimeout(() => {
-        if (sessionStateRef.current === 'idle') {
-          setReplyEmotion('idle');
-        }
-      }, 6500);
-
-      if (liveModeRef.current) {
-        setSessionState('listening');
-        window.setTimeout(() => {
-          if (openRef.current && liveModeRef.current && sessionStateRef.current !== 'thinking' && sessionStateRef.current !== 'speaking') {
-            restartListening();
-          }
-        }, 180);
-      } else {
-        setSessionState('idle');
-      }
-    },
-    []
-  );
-
-  // Forward ref so speakReply & startListening can cleanly hand off without circular deps
   const startListeningRef = useRef<() => void>(() => undefined);
+
+  const finishSpeakingAndResume = useCallback((finalEmotion: CompanionEmotion) => {
+    if (!openRef.current || finishHandledRef.current) return;
+    finishHandledRef.current = true;
+
+    if (outputRafRef.current !== null) {
+      window.cancelAnimationFrame(outputRafRef.current);
+      outputRafRef.current = null;
+    }
+    setAudioLevel(0);
+    setReplyEmotion(finalEmotion);
+
+    if (emotionResetTimerRef.current !== null) {
+      window.clearTimeout(emotionResetTimerRef.current);
+    }
+    emotionResetTimerRef.current = window.setTimeout(() => {
+      if (sessionStateRef.current === 'idle') {
+        setReplyEmotion('idle');
+      }
+    }, 6500);
+
+    if (liveModeRef.current) {
+      setSessionState('listening');
+      window.setTimeout(() => {
+        if (
+          openRef.current &&
+          liveModeRef.current &&
+          sessionStateRef.current !== 'thinking' &&
+          sessionStateRef.current !== 'speaking'
+        ) {
+          startListeningRef.current();
+        }
+      }, 120);
+    } else {
+      setSessionState('idle');
+    }
+  }, []);
+
+  const startOutputMeterLoop = useCallback(() => {
+    if (outputRafRef.current !== null) return;
+    const analyser = outputAnalyserRef.current;
+    if (!analyser) return;
+    const dataBuf = new Uint8Array(analyser.frequencyBinCount);
+
+    const tick = () => {
+      if (sessionStateRef.current !== 'speaking' || !outputAnalyserRef.current) {
+        outputRafRef.current = null;
+        return;
+      }
+      outputAnalyserRef.current.getByteTimeDomainData(dataBuf);
+      let sum = 0;
+      for (let i = 0; i < dataBuf.length; i++) {
+        const v = (dataBuf[i] - 128) / 128;
+        sum += v * v;
+      }
+      const rms = Math.sqrt(sum / dataBuf.length);
+      setAudioLevel(Math.min(1, Math.max(0.06, rms * 4.4)));
+      outputRafRef.current = window.requestAnimationFrame(tick);
+    };
+    outputRafRef.current = window.requestAnimationFrame(tick);
+  }, []);
+
+  const schedulePcmChunk = useCallback(
+    async (base64Pcm: string, signal: AbortSignal) => {
+      if (mutedRef.current || signal.aborted || !openRef.current) return;
+      const samples = decodePcm16Base64(base64Pcm);
+      if (samples.length === 0) return;
+
+      const ctx = await ensureOutputAudioContext();
+      if (signal.aborted || mutedRef.current || !openRef.current) return;
+
+      const buffer = ctx.createBuffer(1, samples.length, OUTPUT_SAMPLE_RATE);
+      buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
+
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      if (outputAnalyserRef.current) {
+        source.connect(outputAnalyserRef.current);
+      } else {
+        source.connect(ctx.destination);
+      }
+
+      const now = ctx.currentTime;
+      const startAt = Math.max(now + 0.02, nextStartTimeRef.current);
+      nextStartTimeRef.current = startAt + buffer.duration;
+      activeSourcesRef.current.add(source);
+
+      source.onended = () => {
+        activeSourcesRef.current.delete(source);
+        if (streamEndedRef.current && activeSourcesRef.current.size === 0) {
+          finishSpeakingAndResume(currentReplyEmotionRef.current);
+        }
+      };
+
+      if (sessionStateRef.current !== 'speaking') {
+        finishHandledRef.current = false;
+        setSessionState('speaking');
+        sessionStateRef.current = 'speaking';
+        startOutputMeterLoop();
+      }
+      source.start(startAt);
+    },
+    [ensureOutputAudioContext, finishSpeakingAndResume, startOutputMeterLoop]
+  );
 
   const speakWithBrowserFallback = useCallback(
     (text: string, emotion: CompanionEmotion, signal: AbortSignal) => {
       if (!isSpeechSynthesisSupported() || mutedRef.current || signal.aborted) {
-        finishSpeakingAndResume(emotion, () => startListeningRef.current());
+        finishHandledRef.current = false;
+        finishSpeakingAndResume(emotion);
         return;
       }
 
       window.speechSynthesis.cancel();
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.lang = localeRef.current;
-      utterance.rate = emotion === 'excited' ? 1.12 : emotion === 'sad' ? 0.94 : 1.03;
+      utterance.rate = emotion === 'excited' ? 1.12 : emotion === 'sad' ? 0.94 : 1.04;
       utterance.pitch =
         voiceRef.current === 'Puck'
-          ? 1.16
+          ? 1.15
           : voiceRef.current === 'Kore'
-            ? 1.08
+            ? 1.06
             : voiceRef.current === 'Fenrir'
-              ? 0.9
-              : 1.12;
+              ? 0.92
+              : 1.1;
 
+      finishHandledRef.current = false;
       setSessionState('speaking');
+      sessionStateRef.current = 'speaking';
       let fakePhase = 0;
       const tick = () => {
         if (sessionStateRef.current !== 'speaking' || signal.aborted) return;
@@ -368,130 +503,18 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
           window.cancelAnimationFrame(outputRafRef.current);
           outputRafRef.current = null;
         }
-        finishSpeakingAndResume(emotion, () => startListeningRef.current());
+        finishSpeakingAndResume(emotion);
       };
       utterance.onerror = () => {
         if (outputRafRef.current !== null) {
           window.cancelAnimationFrame(outputRafRef.current);
           outputRafRef.current = null;
         }
-        finishSpeakingAndResume(emotion, () => startListeningRef.current());
+        finishSpeakingAndResume(emotion);
       };
       window.speechSynthesis.speak(utterance);
     },
     [finishSpeakingAndResume]
-  );
-
-  const speakReply = useCallback(
-    async (text: string, emotion: CompanionEmotion, signal: AbortSignal) => {
-      if (mutedRef.current) {
-        finishSpeakingAndResume(emotion, () => startListeningRef.current());
-        return;
-      }
-
-      try {
-        const res = await fetch('/api/companion/speak', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: text.slice(0, 680),
-            voice: voiceRef.current,
-            locale: localeRef.current,
-            emotion: emotion === 'listening' ? 'idle' : emotion,
-          }),
-          signal,
-        });
-
-        if (signal.aborted) return;
-        if (!res.ok) {
-          speakWithBrowserFallback(text, emotion, signal);
-          return;
-        }
-
-        const data = (await res.json()) as { audio?: string; mimeType?: string };
-        if (signal.aborted || !data.audio) {
-          if (!signal.aborted) {
-            speakWithBrowserFallback(text, emotion, signal);
-          }
-          return;
-        }
-
-        stopOutputPlayback();
-        const url = base64ToBlobUrl(data.audio, data.mimeType || 'audio/wav');
-        outputUrlRef.current = url;
-
-        let audioEl = outputAudioRef.current;
-        if (!audioEl) {
-          audioEl = new Audio();
-          audioEl.crossOrigin = 'anonymous';
-          outputAudioRef.current = audioEl;
-        }
-        audioEl.src = url;
-
-        // Wire Web Audio analyser once per <audio> element for true lip-sync amplitude
-        try {
-          if (!outputAudioCtxRef.current) {
-            const AudioCtx =
-              window.AudioContext ||
-              (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-            const ctx = new AudioCtx();
-            const srcNode = ctx.createMediaElementSource(audioEl);
-            const analyser = ctx.createAnalyser();
-            analyser.fftSize = 256;
-            srcNode.connect(analyser);
-            analyser.connect(ctx.destination);
-            outputAudioCtxRef.current = ctx;
-            outputAnalyserRef.current = analyser;
-          }
-          if (outputAudioCtxRef.current.state === 'suspended') {
-            await outputAudioCtxRef.current.resume().catch(() => undefined);
-          }
-        } catch {
-          // If Web Audio graph fails, still play the audio normally
-        }
-
-        setSessionState('speaking');
-        const dataBuf = outputAnalyserRef.current
-          ? new Uint8Array(outputAnalyserRef.current.frequencyBinCount)
-          : null;
-        let fallbackPhase = 0;
-
-        const tick = () => {
-          if (sessionStateRef.current !== 'speaking' || signal.aborted) return;
-          if (outputAnalyserRef.current && dataBuf) {
-            outputAnalyserRef.current.getByteTimeDomainData(dataBuf);
-            let sum = 0;
-            for (let i = 0; i < dataBuf.length; i++) {
-              const v = (dataBuf[i] - 128) / 128;
-              sum += v * v;
-            }
-            const rms = Math.sqrt(sum / dataBuf.length);
-            setAudioLevel(Math.min(1, Math.max(0.08, rms * 4.2)));
-          } else {
-            fallbackPhase += 0.25;
-            setAudioLevel(0.25 + Math.abs(Math.sin(fallbackPhase)) * 0.5);
-          }
-          outputRafRef.current = window.requestAnimationFrame(tick);
-        };
-        outputRafRef.current = window.requestAnimationFrame(tick);
-
-        audioEl.onended = () => {
-          stopOutputPlayback();
-          finishSpeakingAndResume(emotion, () => startListeningRef.current());
-        };
-        audioEl.onerror = () => {
-          stopOutputPlayback();
-          speakWithBrowserFallback(text, emotion, signal);
-        };
-
-        await audioEl.play();
-      } catch (err) {
-        if (signal.aborted) return;
-        console.warn('Voice synthesis fallback triggered:', err);
-        speakWithBrowserFallback(text, emotion, signal);
-      }
-    },
-    [finishSpeakingAndResume, speakWithBrowserFallback, stopOutputPlayback]
   );
 
   const sendUtterance = useCallback(
@@ -504,8 +527,16 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
       abortRef.current?.abort();
       stopOutputPlayback();
 
+      // Warm output AudioContext immediately on user turn
+      if (!mutedRef.current) {
+        void ensureOutputAudioContext();
+      }
+
       const controller = new AbortController();
       abortRef.current = controller;
+      streamEndedRef.current = false;
+      finishHandledRef.current = false;
+      nextStartTimeRef.current = 0;
 
       const userEntry: CompanionMessage = {
         id: `u_${Date.now()}`,
@@ -518,44 +549,137 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
       setSessionState('thinking');
       setReplyEmotion('thinking');
 
+      let receivedReply = '';
+      let receivedEmotion: CompanionEmotion = 'happy';
+      let receivedAnyAudio = false;
+      let audioUnavailable = false;
+      let audioChain: Promise<void> = Promise.resolve();
+
       try {
-        const res = await fetch('/api/companion/chat', {
+        const res = await fetch('/api/companion/turn', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             messages: history.map((m) => ({ role: m.role, content: m.content })),
             voice: voiceRef.current,
             locale: localeRef.current,
+            clientNowMs: Date.now(),
+            clientTzOffsetMin: new Date().getTimezoneOffset(),
           }),
           signal: controller.signal,
         });
 
-        if (controller.signal.aborted) return;
-        if (!res.ok) {
-          throw new Error('Could not reach your voice friend right now. Please try again.');
+        if (!res.ok || !res.body) {
+          throw new Error('Could not reach ORBITS right now. Please try again.');
         }
 
-        const data = (await res.json()) as {
-          reply?: string;
-          emotion?: CompanionEmotion;
-        };
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done || controller.signal.aborted) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const parts = buffer.split('\n\n');
+          buffer = parts.pop() ?? '';
+
+          for (const part of parts) {
+            const line = part.split('\n').find((l) => l.startsWith('data:'));
+            if (!line) continue;
+            const jsonStr = line.slice(5).trim();
+            if (!jsonStr) continue;
+
+            let evt: {
+              type?: string;
+              reply?: string;
+              emotion?: CompanionEmotion;
+              reminder?: { title?: string; dueAtMs?: number };
+              data?: string;
+              message?: string;
+            };
+            try {
+              evt = JSON.parse(jsonStr);
+            } catch {
+              continue;
+            }
+
+            if (evt.type === 'reply' && evt.reply) {
+              receivedReply = evt.reply;
+              receivedEmotion = evt.emotion ?? 'happy';
+              currentReplyEmotionRef.current = receivedEmotion;
+              setReplyEmotion(receivedEmotion);
+              setMessages((prev) =>
+                [
+                  ...prev,
+                  {
+                    id: `a_${Date.now()}`,
+                    role: 'assistant' as const,
+                    content: receivedReply,
+                    emotion: receivedEmotion,
+                    timestamp: Date.now(),
+                  },
+                ].slice(-24)
+              );
+
+              if (
+                evt.reminder &&
+                typeof evt.reminder.title === 'string' &&
+                typeof evt.reminder.dueAtMs === 'number'
+              ) {
+                onAddReminderRef.current(
+                  evt.reminder.title,
+                  evt.reminder.dueAtMs,
+                  voiceRef.current
+                );
+                void requestBrowserNotificationPermission();
+                setReminderBadgeText(
+                  `Reminder set · ${formatReminderClock(evt.reminder.dueAtMs)}`
+                );
+                if (badgeTimerRef.current !== null) {
+                  window.clearTimeout(badgeTimerRef.current);
+                }
+                badgeTimerRef.current = window.setTimeout(() => {
+                  setReminderBadgeText(null);
+                }, 4500);
+              }
+              if (mutedRef.current) {
+                // Skip waiting for audio if user muted
+                finishHandledRef.current = false;
+                finishSpeakingAndResume(receivedEmotion);
+                controller.abort();
+                reader.releaseLock();
+                return;
+              }
+            } else if (evt.type === 'audio' && evt.data && !mutedRef.current) {
+              receivedAnyAudio = true;
+              const chunk = evt.data;
+              audioChain = audioChain.then(() => schedulePcmChunk(chunk, controller.signal));
+            } else if (evt.type === 'audio_unavailable') {
+              audioUnavailable = true;
+            } else if (evt.type === 'error') {
+              throw new Error(evt.message || 'ORBITS could not reply right now.');
+            }
+          }
+        }
+
+        reader.releaseLock();
+        await audioChain;
+        streamEndedRef.current = true;
+
         if (controller.signal.aborted) return;
 
-        const replyText =
-          data.reply?.trim() || "I'm right here with you! Tell me a bit more.";
-        const emotion: CompanionEmotion = data.emotion ?? 'happy';
-
-        const botEntry: CompanionMessage = {
-          id: `a_${Date.now()}`,
-          role: 'assistant',
-          content: replyText,
-          emotion,
-          timestamp: Date.now(),
-        };
-        setMessages((prev) => [...prev, botEntry].slice(-24));
-        setReplyEmotion(emotion);
-
-        await speakReply(replyText, emotion, controller.signal);
+        if (!receivedAnyAudio || audioUnavailable) {
+          if (receivedReply && !mutedRef.current) {
+            speakWithBrowserFallback(receivedReply, receivedEmotion, controller.signal);
+          } else {
+            finishHandledRef.current = false;
+            finishSpeakingAndResume(receivedEmotion);
+          }
+        } else if (activeSourcesRef.current.size === 0) {
+          finishSpeakingAndResume(receivedEmotion);
+        }
       } catch (err) {
         if (controller.signal.aborted) return;
         setErrorText(
@@ -566,11 +690,17 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
         setSessionState(liveModeRef.current ? 'listening' : 'idle');
         setReplyEmotion('confused');
         if (liveModeRef.current) {
-          window.setTimeout(() => startListeningRef.current(), 300);
+          window.setTimeout(() => startListeningRef.current(), 260);
         }
       }
     },
-    [speakReply, stopOutputPlayback]
+    [
+      ensureOutputAudioContext,
+      finishSpeakingAndResume,
+      schedulePcmChunk,
+      speakWithBrowserFallback,
+      stopOutputPlayback,
+    ]
   );
 
   const handleInterrupt = useCallback(() => {
@@ -620,7 +750,7 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
           }
         }
 
-        // Barge-in: if user starts talking while companion is speaking, stop AI immediately!
+        // Barge-in: stop ORBITS immediately when the user begins talking
         if ((interim.trim() || finalChunk.trim()) && sessionStateRef.current === 'speaking') {
           abortRef.current?.abort();
           stopOutputPlayback();
@@ -637,6 +767,7 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
           if (transcriptTimerRef.current !== null) {
             window.clearTimeout(transcriptTimerRef.current);
           }
+          // Snappy 320ms pause before sending for fast live dialogue
           transcriptTimerRef.current = window.setTimeout(() => {
             const toSend = pendingUtteranceRef.current.trim();
             pendingUtteranceRef.current = '';
@@ -644,7 +775,7 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
               stopRecognition();
               void sendUtterance(toSend);
             }
-          }, 680);
+          }, 320);
         }
       };
 
@@ -652,7 +783,7 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
         const errCode = e?.error ?? '';
         if (errCode === 'aborted' || errCode === 'no-speech') return;
         if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
-          setErrorText('Microphone permission is required for live voice chat.');
+          setErrorText('Microphone permission is required for live chat with ORBITS.');
           setLiveMode(false);
           liveModeRef.current = false;
           setSessionState('idle');
@@ -661,16 +792,12 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
 
       rec.onend = () => {
         recognitionRef.current = null;
-        if (
-          openRef.current &&
-          liveModeRef.current &&
-          sessionStateRef.current === 'listening'
-        ) {
+        if (openRef.current && liveModeRef.current && sessionStateRef.current === 'listening') {
           window.setTimeout(() => {
             if (openRef.current && liveModeRef.current && sessionStateRef.current === 'listening') {
               startListeningRef.current();
             }
-          }, 180);
+          }, 150);
         }
       };
 
@@ -699,11 +826,14 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
 
     if (!speechRecSupported) {
       setErrorText(
-        'Voice recognition is not supported in this browser. Try Chrome, Edge, or Safari—or chat using text below!'
+        'Speech recognition is not supported in this browser. Try Chrome, Edge, or Safari—or chat using text below!'
       );
       setShowTextInput(true);
       return;
     }
+
+    // Unlock audio context immediately on user click for instant playback
+    void ensureOutputAudioContext();
 
     const micOk = await ensureMicPermissionAndMeter();
     if (!micOk) return;
@@ -719,7 +849,7 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
     startRecognitionLoop();
   };
 
-  // Switch voice or locale smoothly while preserving conversation context
+  // Switch tone or accent smoothly while preserving conversation context
   const handleSelectVoice = (nextVoice: CompanionVoiceId) => {
     setVoiceId(nextVoice);
     if (sessionState === 'idle') {
@@ -758,6 +888,7 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
     if (!cleaned) return;
     setTextDraft('');
     stopRecognition();
+    void ensureOutputAudioContext();
     void sendUtterance(cleaned);
   };
 
@@ -786,9 +917,9 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
         ? `"${interimTranscript}"`
         : 'Listening... go ahead and speak'
       : sessionState === 'thinking'
-        ? `${activeVoice.name} is thinking...`
+        ? 'ORBITS is thinking...'
         : sessionState === 'speaking'
-          ? `${activeVoice.name} is speaking...`
+          ? 'ORBITS is speaking...'
           : EMOTION_LABELS[displayedEmotion];
 
   return (
@@ -797,7 +928,7 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
       style={{ ['--companion-glow' as string]: activeVoice.palette.glow }}
       role="dialog"
       aria-modal="true"
-      aria-label="Live Voice Dot Companion"
+      aria-label="ORBITS"
     >
       {/* Top Bar */}
       <header className="flex shrink-0 items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
@@ -808,8 +939,8 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
             aria-hidden="true"
           />
           <div className="min-w-0">
-            <h2 className="truncate font-display text-sm font-semibold tracking-tight">
-              {activeVoice.name}
+            <h2 className="truncate font-display text-sm font-semibold tracking-wider">
+              ORBITS
             </h2>
             <p className="sb-companion-muted truncate text-[11px]">{activeVoice.tagline}</p>
           </div>
@@ -835,17 +966,34 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
 
           <button
             type="button"
+            onClick={() => setRemindersOpen(true)}
+            className="sb-companion-surface relative flex h-9 w-9 items-center justify-center rounded-full hover:opacity-85 transition-opacity"
+            aria-label="Open reminders"
+            title="Reminders"
+          >
+            <Bell className="h-4 w-4" />
+            {reminders.some((r) => !r.fired) ? (
+              <span
+                className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full ring-2 ring-[#111524]"
+                style={{ backgroundColor: activeVoice.palette.chip }}
+                aria-hidden="true"
+              />
+            ) : null}
+          </button>
+
+          <button
+            type="button"
             onClick={handleClose}
             className="sb-companion-surface flex h-9 w-9 items-center justify-center rounded-full hover:opacity-85 transition-opacity"
-            aria-label="Close companion"
-            title="Close companion (Esc)"
+            aria-label="Close ORBITS"
+            title="Close ORBITS (Esc)"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
       </header>
 
-      {/* Main Centered Companion Stage */}
+      {/* Main Centered ORBITS Stage */}
       <main className="flex min-h-0 flex-1 flex-col items-center justify-center px-4 pb-2">
         <div className="relative flex flex-col items-center">
           <DotCharacter
@@ -856,24 +1004,35 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
           />
 
           {/* Subtle status badge */}
-          <div className="mt-2 flex items-center gap-2 text-xs font-medium tracking-wide">
-            <span
-              className="h-2 w-2 rounded-full transition-colors"
-              style={{
-                backgroundColor:
-                  sessionState === 'listening'
-                    ? '#8ef0c8'
-                    : sessionState === 'speaking'
-                      ? activeVoice.palette.chip
-                      : sessionState === 'thinking'
-                        ? '#ffd9a8'
-                        : 'rgba(200, 195, 225, 0.55)',
-              }}
-              aria-hidden="true"
-            />
-            <span className="sb-companion-muted max-w-[320px] sm:max-w-[440px] truncate text-center">
-              {statusText}
-            </span>
+          <div className="mt-2 flex flex-col items-center gap-1.5">
+            <div className="flex items-center gap-2 text-xs font-medium tracking-wide">
+              <span
+                className="h-2 w-2 rounded-full transition-colors"
+                style={{
+                  backgroundColor:
+                    sessionState === 'listening'
+                      ? '#8ef0c8'
+                      : sessionState === 'speaking'
+                        ? activeVoice.palette.chip
+                        : sessionState === 'thinking'
+                          ? '#ffd9a8'
+                          : 'rgba(200, 195, 225, 0.55)',
+                }}
+                aria-hidden="true"
+              />
+              <span className="sb-companion-muted max-w-[320px] sm:max-w-[440px] truncate text-center">
+                {statusText}
+              </span>
+            </div>
+            {reminderBadgeText ? (
+              <div
+                className="flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold text-[#232036] shadow-md"
+                style={{ backgroundColor: activeVoice.palette.chip }}
+              >
+                <Bell className="h-3 w-3" />
+                <span>{reminderBadgeText}</span>
+              </div>
+            ) : null}
           </div>
 
           {/* Last spoken line (clean, gentle subtitle) */}
@@ -886,21 +1045,21 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
               </p>
             ) : (
               <p className="sb-companion-muted text-xs sm:text-sm leading-relaxed">
-                Tap the microphone to talk live in English, or switch voices anytime!
+                Tap the microphone to talk live with ORBITS.
               </p>
             )}
           </div>
         </div>
       </main>
 
-      {/* Bottom Voice Selector & Controls Dock */}
+      {/* Bottom Tone Selector & Controls Dock */}
       <footer className="shrink-0 px-4 pb-5 pt-2 sm:px-6 sm:pb-6">
         <div className="mx-auto flex w-full max-w-[560px] flex-col items-center gap-3.5">
-          {/* 4 Switchable Cute Voices */}
+          {/* 4 Switchable ORBITS Tones */}
           <div
             className="flex flex-wrap items-center justify-center gap-2"
             role="radiogroup"
-            aria-label="Choose companion voice"
+            aria-label="Choose ORBITS tone"
           >
             {COMPANION_VOICE_OPTIONS.map((v) => {
               const selected = v.id === voiceId;
@@ -912,9 +1071,7 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
                   aria-checked={selected}
                   onClick={() => handleSelectVoice(v.id)}
                   className={`sb-companion-surface flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium transition-all ${
-                    selected
-                      ? 'ring-2 scale-[1.03]'
-                      : 'opacity-72 hover:opacity-100'
+                    selected ? 'scale-[1.03]' : 'opacity-72 hover:opacity-100'
                   }`}
                   style={
                     selected
@@ -923,7 +1080,7 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
                         }
                       : undefined
                   }
-                  title={`${v.name} — ${v.tagline}`}
+                  title={v.tagline}
                 >
                   <span
                     className="h-2.5 w-2.5 rounded-full"
@@ -946,7 +1103,7 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
                 type="text"
                 value={textDraft}
                 onChange={(e) => setTextDraft(e.target.value)}
-                placeholder={`Say something to ${activeVoice.name}...`}
+                placeholder="Say something to ORBITS..."
                 className="min-w-0 flex-1 bg-transparent px-2 py-1.5 text-sm focus:outline-none"
                 autoFocus
               />
@@ -1001,14 +1158,14 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
                   backgroundColor: liveMode ? '#ffd6e7' : activeVoice.palette.chip,
                 }}
                 aria-pressed={liveMode}
-                aria-label={liveMode ? 'Pause microphone' : 'Start live voice chat'}
-                title={liveMode ? 'Pause microphone' : 'Start live voice chat'}
+                aria-label={liveMode ? 'Pause microphone' : 'Start talking with ORBITS'}
+                title={liveMode ? 'Pause microphone' : 'Start talking with ORBITS'}
               >
                 {liveMode ? <Mic className="h-6 w-6" /> : <MicOff className="h-6 w-6" />}
               </button>
             )}
 
-            {/* Mute / Unmute Companion Voice */}
+            {/* Mute / Unmute Audio */}
             <button
               type="button"
               onClick={handleToggleMute}
@@ -1016,8 +1173,8 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
                 isMuted ? 'opacity-100 text-rose-300' : 'opacity-80 hover:opacity-100'
               }`}
               aria-pressed={isMuted}
-              aria-label={isMuted ? 'Unmute companion voice' : 'Mute companion voice'}
-              title={isMuted ? 'Unmute voice' : 'Mute voice'}
+              aria-label={isMuted ? 'Unmute ORBITS' : 'Mute ORBITS'}
+              title={isMuted ? 'Unmute ORBITS' : 'Mute ORBITS'}
             >
               {isMuted ? <VolumeX className="h-5 w-5" /> : <Volume2 className="h-5 w-5" />}
             </button>
@@ -1027,7 +1184,7 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
               type="button"
               onClick={handleClose}
               className="flex h-12 w-12 items-center justify-center rounded-full bg-rose-500/85 text-white hover:bg-rose-500 transition-colors"
-              aria-label="End voice conversation"
+              aria-label="End conversation"
               title="End conversation"
             >
               <PhoneOff className="h-5 w-5" />
@@ -1035,6 +1192,16 @@ export function VoiceCompanion({ open, onClose }: VoiceCompanionProps) {
           </div>
         </div>
       </footer>
+
+      <OrbitRemindersDrawer
+        open={remindersOpen}
+        onClose={() => setRemindersOpen(false)}
+        activeVoice={activeVoice}
+        reminders={reminders}
+        onAddReminder={(title, dueAtMs) => onAddReminder(title, dueAtMs, voiceId)}
+        onDeleteReminder={onDeleteReminder}
+        onPreviewNotification={() => onPreviewNotification(voiceId)}
+      />
     </div>
   );
 }

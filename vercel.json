@@ -21,6 +21,9 @@
     },
     "api/companion/speak.ts": {
       "maxDuration": 30
+    },
+    "api/companion/turn.ts": {
+      "maxDuration": 60
     }
   },
   "rewrites": [

@@ -33,6 +33,8 @@ export default async function handler(
       messages: parsed.data.messages,
       voice: parsed.data.voice ?? 'Zephyr',
       locale: parsed.data.locale ?? 'en-US',
+      clientNowMs: parsed.data.clientNowMs,
+      clientTzOffsetMin: parsed.data.clientTzOffsetMin,
     });
     sendJson(res, 200, result);
   } catch (error) {
