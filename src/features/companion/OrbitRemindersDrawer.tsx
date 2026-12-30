@@ -5,9 +5,16 @@ import {
   formatReminderClock,
   formatReminderCountdown,
   getBrowserNotificationPermission,
+  isIOSDevice,
+  isStandalonePWA,
   requestBrowserNotificationPermission,
   type OrbitReminder,
 } from './reminderStore.ts';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
 
 interface OrbitRemindersDrawerProps {
   open: boolean;
@@ -43,6 +50,25 @@ export function OrbitRemindersDrawer({
     getBrowserNotificationPermission()
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [showIosHint, setShowIosHint] = useState(false);
+
+  const isIos = isIOSDevice();
+  const isStandalone = isStandalonePWA();
+
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const onInstalled = () => setInstallPrompt(null);
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -190,43 +216,71 @@ export function OrbitRemindersDrawer({
           </div>
         </form>
 
-        {/* Browser Push Permission & Fancy Preview */}
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2.5 text-xs">
-          <div className="flex items-center gap-2 opacity-85">
-            {permission === 'granted' ? (
-              <BellRing className="h-3.5 w-3.5" style={{ color: activeVoice.palette.chip }} />
-            ) : (
-              <Bell className="h-3.5 w-3.5 opacity-70" />
-            )}
-            <span>
-              {permission === 'granted'
-                ? 'Push alerts enabled'
-                : permission === 'denied'
-                  ? 'Push blocked in browser'
-                  : permission === 'unsupported'
-                    ? 'In-app alerts active'
-                    : 'Enable browser alerts'}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            {permission === 'default' ? (
+        {/* Phone & Browser Push Permission + Fancy Preview */}
+        <div className="mt-4 space-y-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 opacity-85">
+              {permission === 'granted' ? (
+                <BellRing className="h-3.5 w-3.5" style={{ color: activeVoice.palette.chip }} />
+              ) : (
+                <Bell className="h-3.5 w-3.5 opacity-70" />
+              )}
+              <span>
+                {permission === 'granted'
+                  ? 'Phone alerts enabled'
+                  : permission === 'denied'
+                    ? 'Alerts blocked in settings'
+                    : permission === 'unsupported'
+                      ? isIos && !isStandalone
+                        ? 'Add to Home Screen for phone alerts'
+                        : 'In-app alerts active'
+                      : 'Enable phone alerts'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {permission === 'default' ? (
+                <button
+                  type="button"
+                  onClick={() => void handleEnablePush()}
+                  className="rounded-full bg-white/12 px-2.5 py-1 text-[11px] font-medium hover:bg-white/20 transition-colors"
+                >
+                  Allow
+                </button>
+              ) : null}
+              {!isStandalone && installPrompt ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void installPrompt.prompt().then(() => setInstallPrompt(null));
+                  }}
+                  className="rounded-full bg-white/12 px-2.5 py-1 text-[11px] font-medium hover:bg-white/20 transition-colors"
+                >
+                  Add to phone
+                </button>
+              ) : !isStandalone && isIos ? (
+                <button
+                  type="button"
+                  onClick={() => setShowIosHint((v) => !v)}
+                  className="rounded-full bg-white/12 px-2.5 py-1 text-[11px] font-medium hover:bg-white/20 transition-colors"
+                >
+                  iPhone setup
+                </button>
+              ) : null}
               <button
                 type="button"
-                onClick={() => void handleEnablePush()}
-                className="rounded-full bg-white/12 px-2.5 py-1 text-[11px] font-medium hover:bg-white/20 transition-colors"
+                onClick={onPreviewNotification}
+                className="inline-flex items-center gap-1 rounded-full border border-white/15 px-2.5 py-1 text-[11px] font-medium hover:bg-white/12 transition-colors"
               >
-                Allow
+                <Sparkles className="h-3 w-3" style={{ color: activeVoice.palette.chip }} />
+                <span>Preview</span>
               </button>
-            ) : null}
-            <button
-              type="button"
-              onClick={onPreviewNotification}
-              className="inline-flex items-center gap-1 rounded-full border border-white/15 px-2.5 py-1 text-[11px] font-medium hover:bg-white/12 transition-colors"
-            >
-              <Sparkles className="h-3 w-3" style={{ color: activeVoice.palette.chip }} />
-              <span>Preview</span>
-            </button>
+            </div>
           </div>
+          {showIosHint && !isStandalone && isIos ? (
+            <p className="text-[11px] leading-relaxed text-white/70">
+              Tap <strong>Share</strong> in Safari, then <strong>Add to Home Screen</strong>, and open from there to receive phone notifications.
+            </p>
+          ) : null}
         </div>
 
         {/* Upcoming Reminders List */}

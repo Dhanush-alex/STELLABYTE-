@@ -549,11 +549,49 @@ export function VoiceCompanion({
       setSessionState('thinking');
       setReplyEmotion('thinking');
 
+      const assistantMsgId = `a_${Date.now()}`;
       let receivedReply = '';
       let receivedEmotion: CompanionEmotion = 'happy';
       let receivedAnyAudio = false;
       let audioUnavailable = false;
       let audioChain: Promise<void> = Promise.resolve();
+      let insertedAssistantMsg = false;
+
+      const upsertAssistantTranscript = (content: string, emotion: CompanionEmotion) => {
+        setMessages((prev) => {
+          if (insertedAssistantMsg) {
+            return prev.map((m) =>
+              m.id === assistantMsgId ? { ...m, content, emotion } : m
+            );
+          }
+          insertedAssistantMsg = true;
+          return [
+            ...prev,
+            {
+              id: assistantMsgId,
+              role: 'assistant' as const,
+              content,
+              emotion,
+              timestamp: Date.now(),
+            },
+          ].slice(-24);
+        });
+      };
+
+      const applyReminder = (reminder?: { title?: string; dueAtMs?: number }) => {
+        if (!reminder || typeof reminder.title !== 'string' || typeof reminder.dueAtMs !== 'number') {
+          return;
+        }
+        onAddReminderRef.current(reminder.title, reminder.dueAtMs, voiceRef.current);
+        void requestBrowserNotificationPermission();
+        setReminderBadgeText(`Reminder set · ${formatReminderClock(reminder.dueAtMs)}`);
+        if (badgeTimerRef.current !== null) {
+          window.clearTimeout(badgeTimerRef.current);
+        }
+        badgeTimerRef.current = window.setTimeout(() => {
+          setReminderBadgeText(null);
+        }, 4500);
+      };
 
       try {
         const res = await fetch('/api/companion/turn', {
@@ -594,6 +632,7 @@ export function VoiceCompanion({
             let evt: {
               type?: string;
               reply?: string;
+              text?: string;
               emotion?: CompanionEmotion;
               reminder?: { title?: string; dueAtMs?: number };
               data?: string;
@@ -605,53 +644,22 @@ export function VoiceCompanion({
               continue;
             }
 
-            if (evt.type === 'reply' && evt.reply) {
-              receivedReply = evt.reply;
-              receivedEmotion = evt.emotion ?? 'happy';
+            if (evt.type === 'emotion' && evt.emotion) {
+              receivedEmotion = evt.emotion;
               currentReplyEmotionRef.current = receivedEmotion;
               setReplyEmotion(receivedEmotion);
-              setMessages((prev) =>
-                [
-                  ...prev,
-                  {
-                    id: `a_${Date.now()}`,
-                    role: 'assistant' as const,
-                    content: receivedReply,
-                    emotion: receivedEmotion,
-                    timestamp: Date.now(),
-                  },
-                ].slice(-24)
-              );
-
-              if (
-                evt.reminder &&
-                typeof evt.reminder.title === 'string' &&
-                typeof evt.reminder.dueAtMs === 'number'
-              ) {
-                onAddReminderRef.current(
-                  evt.reminder.title,
-                  evt.reminder.dueAtMs,
-                  voiceRef.current
-                );
-                void requestBrowserNotificationPermission();
-                setReminderBadgeText(
-                  `Reminder set · ${formatReminderClock(evt.reminder.dueAtMs)}`
-                );
-                if (badgeTimerRef.current !== null) {
-                  window.clearTimeout(badgeTimerRef.current);
-                }
-                badgeTimerRef.current = window.setTimeout(() => {
-                  setReminderBadgeText(null);
-                }, 4500);
-              }
-              if (mutedRef.current) {
-                // Skip waiting for audio if user muted
-                finishHandledRef.current = false;
-                finishSpeakingAndResume(receivedEmotion);
-                controller.abort();
-                reader.releaseLock();
-                return;
-              }
+            } else if (evt.type === 'transcript' && evt.text) {
+              receivedReply += evt.text;
+              upsertAssistantTranscript(receivedReply.trimStart(), receivedEmotion);
+            } else if (evt.type === 'reminder' && evt.reminder) {
+              applyReminder(evt.reminder);
+            } else if (evt.type === 'reply' && evt.reply) {
+              receivedReply = evt.reply;
+              receivedEmotion = evt.emotion ?? receivedEmotion;
+              currentReplyEmotionRef.current = receivedEmotion;
+              setReplyEmotion(receivedEmotion);
+              upsertAssistantTranscript(receivedReply, receivedEmotion);
+              if (evt.reminder) applyReminder(evt.reminder);
             } else if (evt.type === 'audio' && evt.data && !mutedRef.current) {
               receivedAnyAudio = true;
               const chunk = evt.data;

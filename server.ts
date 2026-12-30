@@ -24,8 +24,11 @@ import {
 import {
   companionChatRequestSchema,
   companionSpeakRequestSchema,
+  extractCompanionReminder,
   generateCompanionReply,
-  streamCompanionSpeech,
+  inferCompanionEmotion,
+  looksLikeReminderRequest,
+  streamNativeVoiceTurn,
   synthesizeCompanionSpeech,
 } from './server/companionCore.ts';
 import { VALIDATION_LIMITS } from './src/lib/validation.ts';
@@ -363,6 +366,9 @@ app.post('/api/companion/turn', async (req: Request, res: Response) => {
 
   const voice = parsed.data.voice ?? 'Zephyr';
   const locale = parsed.data.locale ?? 'en-US';
+  const latestUser =
+    [...parsed.data.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+  const initialEmotion = inferCompanionEmotion(latestUser);
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -384,45 +390,44 @@ app.post('/api/companion/turn', async (req: Request, res: Response) => {
   };
 
   try {
-    const result = await generateCompanionReply({
-      messages: parsed.data.messages,
-      voice,
-      locale,
-      clientNowMs: parsed.data.clientNowMs,
-      clientTzOffsetMin: parsed.data.clientTzOffsetMin,
-    });
-    if (clientClosed) return;
+    const reminderPromise = looksLikeReminderRequest(latestUser)
+      ? extractCompanionReminder(
+          latestUser,
+          parsed.data.clientNowMs,
+          parsed.data.clientTzOffsetMin
+        ).then((reminder) => {
+          if (reminder && !clientClosed) {
+            writeEvent({ type: 'reminder', reminder });
+          }
+          return reminder;
+        })
+      : Promise.resolve(null);
 
-    writeEvent({
-      type: 'reply',
-      reply: result.reply,
-      emotion: result.emotion,
-      ...(result.reminder ? { reminder: result.reminder } : {}),
-    });
+    writeEvent({ type: 'emotion', emotion: initialEmotion });
 
-    try {
-      const streamed = await streamCompanionSpeech(
-        {
-          text: result.reply.slice(0, 650),
-          voice,
-          locale,
-          emotion: result.emotion,
-        },
-        (data) => writeEvent({ type: 'audio', data }),
-        () => clientClosed
-      );
-      if (!streamed && !clientClosed) {
-        writeEvent({ type: 'audio_unavailable' });
-      }
-    } catch (ttsErr) {
-      console.error(
-        '[ORBITS stream TTS error]:',
-        ttsErr instanceof Error ? ttsErr.message : String(ttsErr)
-      );
-      writeEvent({ type: 'audio_unavailable' });
-    }
+    const { transcript, audioChunks } = await streamNativeVoiceTurn(
+      {
+        messages: parsed.data.messages,
+        voice,
+        locale,
+        clientNowMs: parsed.data.clientNowMs,
+        clientTzOffsetMin: parsed.data.clientTzOffsetMin,
+      },
+      {
+        onTranscriptDelta: (text) => writeEvent({ type: 'transcript', text }),
+        onAudioChunk: (data) => writeEvent({ type: 'audio', data }),
+      },
+      () => clientClosed
+    );
+
+    await reminderPromise;
 
     if (!clientClosed) {
+      const finalEmotion = inferCompanionEmotion(latestUser, transcript);
+      writeEvent({ type: 'emotion', emotion: finalEmotion });
+      if (audioChunks === 0) {
+        writeEvent({ type: 'audio_unavailable' });
+      }
       writeEvent({ type: 'done' });
     }
   } catch (error) {

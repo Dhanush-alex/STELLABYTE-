@@ -81,6 +81,59 @@ export function formatReminderCountdown(dueAtMs: number, nowMs: number): string 
   return new Date(dueAtMs).toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
+export function isIOSDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /iphone|ipad|ipod/i.test(navigator.userAgent);
+}
+
+export function isStandalonePWA(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.matchMedia?.('(display-mode: standalone)').matches ||
+    (window.navigator as unknown as { standalone?: boolean }).standalone === true
+  );
+}
+
+export function registerOrbitServiceWorker(): void {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
+    // Ignore registration errors in unsupported/restricted environments
+  });
+}
+
+export function syncRemindersWithServiceWorker(reminders: OrbitReminder[]): void {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+  const payload = reminders
+    .filter((r) => !r.fired)
+    .map((r) => ({
+      id: r.id,
+      title: r.title,
+      toneName: r.toneName,
+      voiceId: r.voiceId,
+      dueAtMs: r.dueAtMs,
+      fired: r.fired,
+    }));
+
+  const post = (worker: ServiceWorker | null | undefined) => {
+    if (!worker) return;
+    try {
+      worker.postMessage({ type: 'ORBIT_SYNC_REMINDERS', reminders: payload });
+    } catch {
+      // ignore postMessage errors
+    }
+  };
+
+  if (navigator.serviceWorker.controller) {
+    post(navigator.serviceWorker.controller);
+    return;
+  }
+  navigator.serviceWorker.ready
+    .then((reg) => {
+      post(reg.active);
+    })
+    .catch(() => undefined);
+}
+
 export function getBrowserNotificationPermission(): NotificationPermission | 'unsupported' {
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return 'unsupported';
@@ -101,20 +154,62 @@ export async function requestBrowserNotificationPermission(): Promise<
   }
 }
 
-function buildPastelDotIconDataUrl(hexColor: string): string {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" rx="34" fill="#13182b"/><circle cx="64" cy="64" r="38" fill="${hexColor}"/><circle cx="50" cy="58" r="5" fill="#2b2740"/><circle cx="78" cy="58" r="5" fill="#2b2740"/><circle cx="48" cy="56" r="1.8" fill="#ffffff"/><circle cx="76" cy="56" r="1.8" fill="#ffffff"/><path d="M54 74 Q64 83 74 74" fill="none" stroke="#2b2740" stroke-width="4" stroke-linecap="round"/><circle cx="38" cy="70" r="5.5" fill="#ff9eb8" opacity="0.8"/><circle cx="90" cy="70" r="5.5" fill="#ff9eb8" opacity="0.8"/></svg>`;
-  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
-}
-
 export function sendBrowserPushNotification(reminder: OrbitReminder): boolean {
   if (typeof window === 'undefined' || !('Notification' in window)) return false;
   if (Notification.permission !== 'granted') return false;
-  try {
-    const n = new Notification(`ORBITS · ${reminder.toneName}`, {
+
+  const title = `ORBITS · ${reminder.toneName}`;
+  const icon = '/pwa-192x192.png';
+  const tag = `orbit-reminder-${reminder.id}`;
+
+  // Mobile browsers (Android Chrome, iOS Home Screen PWA, Edge Mobile) require
+  // ServiceWorkerRegistration.showNotification instead of new Notification().
+  if ('serviceWorker' in navigator) {
+    const swOptions = {
       body: reminder.title,
-      icon: buildPastelDotIconDataUrl(reminder.chipColor),
-      badge: buildPastelDotIconDataUrl(reminder.chipColor),
-      tag: `orbit-reminder-${reminder.id}`,
+      icon,
+      badge: icon,
+      tag,
+      renotify: true,
+      requireInteraction: true,
+      vibrate: [180, 70, 180, 70, 260],
+      timestamp: reminder.dueAtMs || Date.now(),
+      data: {
+        id: reminder.id,
+        title: reminder.title,
+        toneName: reminder.toneName,
+        voiceId: reminder.voiceId,
+        dueAtMs: reminder.dueAtMs,
+        url: '/',
+      },
+      actions: [
+        { action: 'snooze', title: 'Snooze 5m' },
+        { action: 'done', title: 'Done' },
+      ],
+    } as NotificationOptions;
+
+    navigator.serviceWorker.ready
+      .then((reg) => reg.showNotification(title, swOptions))
+      .catch(() => {
+        try {
+          const n = new Notification(title, { body: reminder.title, icon, badge: icon, tag });
+          n.onclick = () => {
+            window.focus();
+            n.close();
+          };
+        } catch {
+          // ignore on browsers that strictly forbid Notification constructor
+        }
+      });
+    return true;
+  }
+
+  try {
+    const n = new Notification(title, {
+      body: reminder.title,
+      icon,
+      badge: icon,
+      tag,
       silent: false,
     });
     n.onclick = () => {

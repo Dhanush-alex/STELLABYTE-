@@ -31,6 +31,7 @@ import {
   playReminderChime,
   saveOrbitReminders,
   sendBrowserPushNotification,
+  syncRemindersWithServiceWorker,
   type OrbitReminder,
 } from './features/companion/reminderStore.ts';
 import type { CompanionVoiceId } from './features/companion/companionTypes.ts';
@@ -254,7 +255,43 @@ export default function App() {
 
   useEffect(() => {
     saveOrbitReminders(orbitReminders);
+    syncRemindersWithServiceWorker(orbitReminders);
   }, [orbitReminders]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      const msg = event.data as
+        | { type?: string; action?: string; id?: string; dueAtMs?: number }
+        | undefined;
+      if (!msg || msg.type !== 'ORBIT_REMINDER_ACTION' || !msg.id) return;
+
+      if (msg.action === 'snooze' && typeof msg.dueAtMs === 'number') {
+        const nextDue = msg.dueAtMs;
+        setActiveOrbitAlerts((prev) => prev.filter((a) => a.id !== msg.id));
+        setOrbitReminders((prev) =>
+          prev.map((r) => (r.id === msg.id ? { ...r, dueAtMs: nextDue, fired: false } : r))
+        );
+      } else if (msg.action === 'done') {
+        setActiveOrbitAlerts((prev) => prev.filter((a) => a.id !== msg.id));
+        setOrbitReminders((prev) =>
+          prev.map((r) => (r.id === msg.id ? { ...r, fired: true } : r))
+        );
+      } else if (msg.action === 'fired') {
+        const matched = orbitRemindersRef.current.find((r) => r.id === msg.id);
+        setOrbitReminders((prev) =>
+          prev.map((r) => (r.id === msg.id ? { ...r, fired: true } : r))
+        );
+        if (matched) {
+          setActiveOrbitAlerts((alerts) =>
+            alerts.some((a) => a.id === matched.id) ? alerts : [matched, ...alerts].slice(0, 4)
+          );
+        }
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+  }, []);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
