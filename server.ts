@@ -24,10 +24,12 @@ import {
 import {
   companionChatRequestSchema,
   companionSpeakRequestSchema,
+  companionVoiceTurnRequestSchema,
   extractCompanionReminder,
   generateCompanionReply,
   inferCompanionEmotion,
   looksLikeReminderRequest,
+  streamNativeAudioToVoiceTurn,
   streamNativeVoiceTurn,
   synthesizeCompanionSpeech,
 } from './server/companionCore.ts';
@@ -437,6 +439,116 @@ app.post('/api/companion/turn', async (req: Request, res: Response) => {
 
     if (!clientClosed) {
       const finalEmotion = inferCompanionEmotion(latestUser, transcript);
+      writeEvent({ type: 'emotion', emotion: finalEmotion });
+      if (audioChunks === 0) {
+        writeEvent({ type: 'audio_unavailable' });
+      }
+      writeEvent({ type: 'done' });
+    }
+  } catch (error) {
+    if (!clientClosed) {
+      const formatted = formatModelError(error);
+      writeEvent({
+        type: 'error',
+        code: formatted.code,
+        message: formatted.message,
+      });
+    }
+  } finally {
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
+});
+
+app.post('/api/companion/voice-turn', async (req: Request, res: Response) => {
+  const parsed = companionVoiceTurnRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ code: 'INVALID_REQUEST', message: 'Invalid ORBITS audio payload.' });
+    return;
+  }
+
+  const voice = parsed.data.voice ?? 'Zephyr';
+  const locale = parsed.data.locale ?? 'en-US';
+  const history = parsed.data.messages ?? [];
+
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+
+  let clientClosed = false;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+    }
+  });
+
+  const writeEvent = (payload: Record<string, unknown>) => {
+    if (!clientClosed && !res.writableEnded) {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+
+  let reminderPromise: Promise<unknown> | null = null;
+  let userTranscriptAccum = '';
+  let checkedReminder = false;
+
+  const maybeExtractReminder = () => {
+    if (checkedReminder) return;
+    if (!looksLikeReminderRequest(userTranscriptAccum)) return;
+    checkedReminder = true;
+    const snapshot = userTranscriptAccum.trim();
+    reminderPromise = extractCompanionReminder(
+      snapshot,
+      parsed.data.clientNowMs,
+      parsed.data.clientTzOffsetMin
+    ).then((reminder) => {
+      if (reminder && !clientClosed) {
+        writeEvent({ type: 'reminder', reminder });
+      }
+      return reminder;
+    });
+  };
+
+  try {
+    const { userTranscript, assistantTranscript, audioChunks } =
+      await streamNativeAudioToVoiceTurn(
+        {
+          audioBase64: parsed.data.audioBase64,
+          mimeType: parsed.data.mimeType,
+          messages: history,
+          voice,
+          locale,
+          clientNowMs: parsed.data.clientNowMs,
+          clientTzOffsetMin: parsed.data.clientTzOffsetMin,
+        },
+        {
+          onUserTranscriptDelta: (text) => {
+            userTranscriptAccum += text;
+            writeEvent({ type: 'user_transcript', text });
+          },
+          onUserTranscriptComplete: (full) => {
+            userTranscriptAccum = full;
+            maybeExtractReminder();
+            const emotion = inferCompanionEmotion(full);
+            writeEvent({ type: 'emotion', emotion });
+          },
+          onTranscriptDelta: (text) => writeEvent({ type: 'transcript', text }),
+          onAudioChunk: (data) => writeEvent({ type: 'audio', data }),
+        },
+        () => clientClosed
+      );
+
+    maybeExtractReminder();
+    if (reminderPromise) {
+      await reminderPromise;
+    }
+
+    if (!clientClosed) {
+      const finalEmotion = inferCompanionEmotion(userTranscript, assistantTranscript);
       writeEvent({ type: 'emotion', emotion: finalEmotion });
       if (audioChunks === 0) {
         writeEvent({ type: 'audio_unavailable' });

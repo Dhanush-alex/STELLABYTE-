@@ -12,13 +12,10 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  getSpeechRecognitionCtor,
-  isSpeechSynthesisSupported,
-  type SpeechRecognitionLike,
-} from '../../lib/speech.ts';
+import { isSpeechSynthesisSupported } from '../../lib/speech.ts';
 import { DotCharacter } from './DotCharacter.tsx';
 import { OrbitRemindersDrawer } from './OrbitRemindersDrawer.tsx';
+import { OrbitVoiceCapture } from './voiceCapture.ts';
 import {
   formatReminderClock,
   requestBrowserNotificationPermission,
@@ -108,12 +105,9 @@ export function VoiceCompanion({
   messagesRef.current = messages;
   openRef.current = open;
 
-  // Mic capture refs
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const micStreamRef = useRef<MediaStream | null>(null);
-  const micAudioCtxRef = useRef<AudioContext | null>(null);
-  const micAnalyserRef = useRef<AnalyserNode | null>(null);
-  const micRafRef = useRef<number | null>(null);
+  // Real 16kHz PCM voice capture ref (works on every mobile & desktop browser)
+  const voiceCaptureRef = useRef<OrbitVoiceCapture | null>(null);
+  const [speechDetected, setSpeechDetected] = useState(false);
 
   // Gapless streaming PCM output refs
   const outputAudioCtxRef = useRef<AudioContext | null>(null);
@@ -126,16 +120,10 @@ export function VoiceCompanion({
   const currentReplyEmotionRef = useRef<CompanionEmotion>('happy');
 
   const abortRef = useRef<AbortController | null>(null);
-  const transcriptTimerRef = useRef<number | null>(null);
-  const interimTimerRef = useRef<number | null>(null);
-  const pendingUtteranceRef = useRef('');
-  const lastInterimRef = useRef('');
   const emotionResetTimerRef = useRef<number | null>(null);
   const badgeTimerRef = useRef<number | null>(null);
   const onAddReminderRef = useRef(onAddReminder);
   onAddReminderRef.current = onAddReminder;
-
-  const speechRecSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
 
   const activeVoice = useMemo(
     () => COMPANION_VOICE_OPTIONS.find((v) => v.id === voiceId) ?? COMPANION_VOICE_OPTIONS[0],
@@ -226,45 +214,17 @@ export function VoiceCompanion({
   }, []);
 
   const stopMicMeter = useCallback(() => {
-    if (micRafRef.current !== null) {
-      window.cancelAnimationFrame(micRafRef.current);
-      micRafRef.current = null;
+    if (voiceCaptureRef.current) {
+      voiceCaptureRef.current.destroy();
+      voiceCaptureRef.current = null;
     }
-    if (micStreamRef.current) {
-      micStreamRef.current.getTracks().forEach((t) => t.stop());
-      micStreamRef.current = null;
-    }
-    if (micAudioCtxRef.current) {
-      void micAudioCtxRef.current.close().catch(() => undefined);
-      micAudioCtxRef.current = null;
-    }
-    micAnalyserRef.current = null;
+    setSpeechDetected(false);
     setAudioLevel(0);
   }, []);
 
   const stopRecognition = useCallback(() => {
-    if (transcriptTimerRef.current !== null) {
-      window.clearTimeout(transcriptTimerRef.current);
-      transcriptTimerRef.current = null;
-    }
-    if (interimTimerRef.current !== null) {
-      window.clearTimeout(interimTimerRef.current);
-      interimTimerRef.current = null;
-    }
-    pendingUtteranceRef.current = '';
-    lastInterimRef.current = '';
-    if (recognitionRef.current) {
-      const rec = recognitionRef.current;
-      recognitionRef.current = null;
-      rec.onresult = null;
-      rec.onerror = null;
-      rec.onend = null;
-      try {
-        rec.abort();
-      } catch {
-        // ignore abort failure
-      }
-    }
+    voiceCaptureRef.current?.pauseListening();
+    setSpeechDetected(false);
     setInterimTranscript('');
   }, []);
 
@@ -285,6 +245,7 @@ export function VoiceCompanion({
       outputAudioCtxRef.current = null;
     }
     outputAnalyserRef.current = null;
+    sessionStateRef.current = 'idle';
     setSessionState('idle');
     setReplyEmotion('idle');
     setAudioLevel(0);
@@ -299,88 +260,6 @@ export function VoiceCompanion({
       teardownAll();
     };
   }, [open, teardownAll]);
-
-  const startMicMeterLoop = useCallback(() => {
-    const analyser = micAnalyserRef.current;
-    if (!analyser) return;
-    const data = new Uint8Array(analyser.frequencyBinCount);
-
-    const tick = () => {
-      if (!micAnalyserRef.current) return;
-      if (sessionStateRef.current === 'listening') {
-        micAnalyserRef.current.getByteTimeDomainData(data);
-        let sum = 0;
-        for (let i = 0; i < data.length; i++) {
-          const v = (data[i] - 128) / 128;
-          sum += v * v;
-        }
-        const rms = Math.sqrt(sum / data.length);
-        const level = Math.min(1, Math.max(0, (rms - 0.015) * 4.5));
-        setAudioLevel(level);
-      }
-      micRafRef.current = window.requestAnimationFrame(tick);
-    };
-
-    if (micRafRef.current !== null) {
-      window.cancelAnimationFrame(micRafRef.current);
-    }
-    micRafRef.current = window.requestAnimationFrame(tick);
-  }, []);
-
-  const ensureMicPermissionAndMeter = useCallback(async (): Promise<boolean> => {
-    // On mobile browsers (Android Chrome / iOS Safari), keeping a separate
-    // getUserMedia stream open simultaneously can starve SpeechRecognition.
-    const isMobile =
-      typeof navigator !== 'undefined' && /android|iphone|ipad|ipod/i.test(navigator.userAgent);
-    if (isMobile) {
-      return true;
-    }
-    if (micStreamRef.current && micAnalyserRef.current) {
-      startMicMeterLoop();
-      return true;
-    }
-    if (!navigator.mediaDevices?.getUserMedia) {
-      return true;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      if (!openRef.current) {
-        stream.getTracks().forEach((t) => t.stop());
-        return false;
-      }
-      micStreamRef.current = stream;
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
-      const source = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      source.connect(analyser);
-      micAudioCtxRef.current = ctx;
-      micAnalyserRef.current = analyser;
-      startMicMeterLoop();
-      return true;
-    } catch (err) {
-      const name = err && typeof err === 'object' && 'name' in err ? String(err.name) : '';
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        setErrorText(
-          'Microphone permission was blocked. Allow microphone access in your browser settings, or use the text chat button below.'
-        );
-      } else if (name === 'NotFoundError') {
-        setErrorText('No microphone was found on this device. You can still chat using text!');
-      } else {
-        setErrorText('Could not access your microphone. Please check permissions and try again.');
-      }
-      return false;
-    }
-  }, [startMicMeterLoop]);
 
   const startListeningRef = useRef<() => void>(() => undefined);
 
@@ -845,166 +724,287 @@ export function VoiceCompanion({
     }
   }, [stopOutputPlayback]);
 
-  const startRecognitionLoop = useCallback(() => {
-    const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor) {
-      setErrorText(
-        'Live speech recognition is not supported in this browser (try Chrome, Edge, or Safari). You can still type below!'
-      );
-      setLiveMode(false);
-      liveModeRef.current = false;
-      sessionStateRef.current = 'idle';
-      setSessionState('idle');
-      setShowTextInput(true);
-      return;
-    }
+  const sendVoiceTurn = useCallback(
+    async (audioBase64: string) => {
+      if (!audioBase64 || !openRef.current) return;
 
-    stopRecognition();
+      setErrorText(null);
+      setSpeechDetected(false);
+      setInterimTranscript('');
+      abortRef.current?.abort();
+      stopOutputPlayback();
 
-    const isMobile =
-      typeof navigator !== 'undefined' && /android|iphone|ipad|ipod/i.test(navigator.userAgent);
-
-    const flushAndSend = () => {
-      if (transcriptTimerRef.current !== null) {
-        window.clearTimeout(transcriptTimerRef.current);
-        transcriptTimerRef.current = null;
+      if (!mutedRef.current) {
+        void ensureOutputAudioContext();
       }
-      if (interimTimerRef.current !== null) {
-        window.clearTimeout(interimTimerRef.current);
-        interimTimerRef.current = null;
-      }
-      const combined = `${pendingUtteranceRef.current} ${lastInterimRef.current}`.trim();
-      pendingUtteranceRef.current = '';
-      lastInterimRef.current = '';
-      if (!combined) return false;
-      stopRecognition();
-      void sendUtterance(combined);
-      return true;
-    };
 
-    try {
-      const rec = new Ctor();
-      // Mobile browsers (especially Android Chrome) capture far more reliably with single-utterance mode
-      rec.continuous = !isMobile;
-      rec.interimResults = true;
-      rec.lang = localeRef.current;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      streamEndedRef.current = false;
+      finishHandledRef.current = false;
+      nextStartTimeRef.current = 0;
 
-      rec.onresult = (event) => {
-        let interim = '';
-        let finalChunk = '';
+      const priorHistory = messagesRef.current
+        .map((m) => ({ role: m.role, content: m.content.trim().slice(0, 2000) }))
+        .filter((m) => m.content.length > 0)
+        .slice(-12);
 
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const item = event.results[i];
-          const txt = item[0]?.transcript ?? '';
-          if (item.isFinal) {
-            finalChunk += `${txt} `;
-          } else {
-            interim += txt;
+      sessionStateRef.current = 'thinking';
+      setSessionState('thinking');
+      setReplyEmotion('thinking');
+
+      const userMsgId = `u_${Date.now()}`;
+      const assistantMsgId = `a_${Date.now() + 1}`;
+      let insertedUser = false;
+      let insertedAssistant = false;
+      let userText = '';
+      let receivedReply = '';
+      let receivedEmotion: CompanionEmotion = 'happy';
+      let receivedAnyAudio = false;
+      let audioUnavailable = false;
+      let audioSuspended = false;
+      let audioChain: Promise<void> = Promise.resolve();
+
+      const upsertUserTranscript = (content: string) => {
+        setMessages((prev) => {
+          if (insertedUser) {
+            return prev.map((m) => (m.id === userMsgId ? { ...m, content } : m));
           }
+          insertedUser = true;
+          return [
+            ...prev,
+            { id: userMsgId, role: 'user' as const, content, timestamp: Date.now() },
+          ].slice(-24);
+        });
+      };
+
+      const upsertAssistantTranscript = (content: string, emotion: CompanionEmotion) => {
+        setMessages((prev) => {
+          if (insertedAssistant) {
+            return prev.map((m) =>
+              m.id === assistantMsgId ? { ...m, content, emotion } : m
+            );
+          }
+          insertedAssistant = true;
+          return [
+            ...prev,
+            { id: assistantMsgId, role: 'assistant' as const, content, emotion, timestamp: Date.now() },
+          ].slice(-24);
+        });
+      };
+
+      const applyReminder = (reminder?: { title?: string; dueAtMs?: number }) => {
+        if (!reminder || typeof reminder.title !== 'string' || typeof reminder.dueAtMs !== 'number') {
+          return;
+        }
+        onAddReminderRef.current(reminder.title, reminder.dueAtMs, voiceRef.current);
+        void requestBrowserNotificationPermission();
+        setReminderBadgeText(`Reminder set · ${formatReminderClock(reminder.dueAtMs)}`);
+        if (badgeTimerRef.current !== null) {
+          window.clearTimeout(badgeTimerRef.current);
+        }
+        badgeTimerRef.current = window.setTimeout(() => {
+          setReminderBadgeText(null);
+        }, 4500);
+      };
+
+      const processEvent = (jsonStr: string) => {
+        let evt: {
+          type?: string;
+          text?: string;
+          emotion?: CompanionEmotion;
+          reminder?: { title?: string; dueAtMs?: number };
+          data?: string;
+          message?: string;
+        };
+        try {
+          evt = JSON.parse(jsonStr);
+        } catch {
+          return;
         }
 
-        // Barge-in: stop ORBITS immediately when the user begins talking
-        if ((interim.trim() || finalChunk.trim()) && sessionStateRef.current === 'speaking') {
-          abortRef.current?.abort();
-          stopOutputPlayback();
-          sessionStateRef.current = 'listening';
-          setSessionState('listening');
-        }
-
-        if (interim.trim()) {
-          const cleanInterim = interim.trim();
-          lastInterimRef.current = cleanInterim;
-          setInterimTranscript(
-            pendingUtteranceRef.current
-              ? `${pendingUtteranceRef.current} ${cleanInterim}`.trim()
-              : cleanInterim
-          );
-          if (interimTimerRef.current !== null) {
-            window.clearTimeout(interimTimerRef.current);
+        if (evt.type === 'user_transcript' && evt.text) {
+          userText += evt.text;
+          const cleanUser = userText.replace(/\s+/g, ' ').trimStart();
+          if (cleanUser) {
+            setInterimTranscript(cleanUser);
+            upsertUserTranscript(cleanUser);
           }
-          // Auto-send if browser leaves speech stuck in interim without firing isFinal
-          interimTimerRef.current = window.setTimeout(() => {
-            if (sessionStateRef.current === 'listening') {
-              flushAndSend();
-            }
-          }, 1100);
-        }
-
-        if (finalChunk.trim()) {
-          if (interimTimerRef.current !== null) {
-            window.clearTimeout(interimTimerRef.current);
-            interimTimerRef.current = null;
+        } else if (evt.type === 'emotion' && evt.emotion) {
+          receivedEmotion = evt.emotion;
+          currentReplyEmotionRef.current = receivedEmotion;
+          setReplyEmotion(receivedEmotion);
+        } else if (evt.type === 'transcript' && evt.text) {
+          receivedReply += evt.text;
+          const clean = receivedReply.trimStart();
+          if (clean) {
+            upsertAssistantTranscript(clean, receivedEmotion);
           }
-          lastInterimRef.current = '';
-          pendingUtteranceRef.current = `${pendingUtteranceRef.current} ${finalChunk}`.trim();
-          setInterimTranscript(pendingUtteranceRef.current);
-          if (transcriptTimerRef.current !== null) {
-            window.clearTimeout(transcriptTimerRef.current);
-          }
-          // Snappy 320ms pause before sending for fast live dialogue
-          transcriptTimerRef.current = window.setTimeout(() => {
-            flushAndSend();
-          }, 320);
+        } else if (evt.type === 'reminder' && evt.reminder) {
+          applyReminder(evt.reminder);
+        } else if (evt.type === 'audio' && evt.data && !mutedRef.current && !audioSuspended) {
+          receivedAnyAudio = true;
+          const chunk = evt.data;
+          audioChain = audioChain
+            .then(() => schedulePcmChunk(chunk, controller.signal))
+            .catch(() => {
+              audioSuspended = true;
+              audioUnavailable = true;
+            });
+        } else if (evt.type === 'audio_unavailable') {
+          audioUnavailable = true;
+        } else if (evt.type === 'error') {
+          throw new Error(evt.message || 'ORBITS could not hear that clearly. Please try again.');
         }
       };
 
-      rec.onerror = (e) => {
-        const errCode = e?.error ?? '';
-        if (errCode === 'aborted' || errCode === 'no-speech') return;
-        if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
-          setErrorText('Microphone permission is required for live chat with ORBITS.');
+      try {
+        const res = await fetch('/api/companion/voice-turn', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audioBase64,
+            mimeType: 'audio/pcm;rate=16000',
+            messages: priorHistory,
+            voice: voiceRef.current,
+            locale: localeRef.current,
+            clientNowMs: Date.now(),
+            clientTzOffsetMin: new Date().getTimezoneOffset(),
+          }),
+          signal: controller.signal,
+        });
+
+        if (!res.ok || !res.body) {
+          throw new Error('Could not send voice right now. Please try again.');
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done || controller.signal.aborted) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const parts = buffer.split(/\r?\n\r?\n/);
+          buffer = parts.pop() ?? '';
+
+          for (const part of parts) {
+            const line = part.split(/\r?\n/).find((l) => l.startsWith('data:'));
+            if (!line) continue;
+            const jsonStr = line.slice(5).trim();
+            if (!jsonStr) continue;
+            processEvent(jsonStr);
+          }
+        }
+
+        if (buffer.trim()) {
+          const line = buffer.split(/\r?\n/).find((l) => l.startsWith('data:'));
+          if (line) {
+            const jsonStr = line.slice(5).trim();
+            if (jsonStr) processEvent(jsonStr);
+          }
+        }
+
+        reader.releaseLock();
+        await audioChain;
+        streamEndedRef.current = true;
+        setInterimTranscript('');
+
+        if (abortRef.current !== controller || controller.signal.aborted) return;
+
+        if (!receivedReply.trim() && !receivedAnyAudio) {
+          setErrorText("Didn't catch that clearly—try speaking a bit closer to the mic.");
+          finishHandledRef.current = false;
+          finishSpeakingAndResume('confused');
+          return;
+        }
+
+        if (!receivedAnyAudio || audioUnavailable || audioSuspended) {
+          if (receivedReply && !mutedRef.current) {
+            speakWithBrowserFallback(receivedReply, receivedEmotion, controller.signal);
+          } else {
+            finishHandledRef.current = false;
+            finishSpeakingAndResume(receivedEmotion);
+          }
+        } else if (activeSourcesRef.current.size === 0) {
+          finishSpeakingAndResume(receivedEmotion);
+        }
+      } catch (err) {
+        if (controller.signal.aborted && !openRef.current) return;
+        if (abortRef.current !== controller) return;
+        setInterimTranscript('');
+        setErrorText(
+          err instanceof Error
+            ? err.message
+            : 'Could not send voice right now. Please try again.'
+        );
+        finishHandledRef.current = false;
+        finishSpeakingAndResume('confused');
+      }
+    },
+    [
+      ensureOutputAudioContext,
+      finishSpeakingAndResume,
+      schedulePcmChunk,
+      speakWithBrowserFallback,
+      stopOutputPlayback,
+    ]
+  );
+
+  const startRecognitionLoop = useCallback(() => {
+    if (!openRef.current || !liveModeRef.current) return;
+    setErrorText(null);
+    setInterimTranscript('');
+    setSpeechDetected(false);
+
+    if (!voiceCaptureRef.current) {
+      voiceCaptureRef.current = new OrbitVoiceCapture({
+        onLevel: (level, hasSpeech) => {
+          if (sessionStateRef.current === 'listening') {
+            setAudioLevel(level);
+            setSpeechDetected(hasSpeech);
+          }
+        },
+        onUtteranceReady: (audioBase64) => {
+          if (!openRef.current) return;
+          void sendVoiceTurn(audioBase64);
+        },
+        onError: (message) => {
+          setErrorText(message);
           setLiveMode(false);
           liveModeRef.current = false;
           sessionStateRef.current = 'idle';
           setSessionState('idle');
+          setSpeechDetected(false);
           setShowTextInput(true);
-        } else if (errCode === 'audio-capture') {
-          setErrorText('No microphone signal detected. Check your mic or type below.');
-          setShowTextInput(true);
-        } else if (errCode === 'network') {
-          setErrorText('Voice recognition needs an active connection. Try again or type below.');
-          setShowTextInput(true);
-        } else if (errCode === 'language-not-supported') {
-          setErrorText('Selected voice language is not supported here. Try switching to English (US).');
-        }
-      };
+        },
+      });
+    }
 
-      rec.onend = () => {
-        recognitionRef.current = null;
-        // CRITICAL: Always flush and send any captured speech BEFORE restarting recognition,
-        // otherwise stopRecognition() would erase pendingUtteranceRef / lastInterimRef!
-        if (openRef.current && sessionStateRef.current === 'listening') {
-          const sent = flushAndSend();
-          if (sent) return;
-        }
-        if (openRef.current && liveModeRef.current && sessionStateRef.current === 'listening') {
-          window.setTimeout(() => {
-            if (openRef.current && liveModeRef.current && sessionStateRef.current === 'listening') {
-              startListeningRef.current();
-            }
-          }, 150);
-        }
-      };
-
-      recognitionRef.current = rec;
-      rec.start();
-    } catch (err) {
-      const name = err && typeof err === 'object' && 'name' in err ? String(err.name) : '';
-      if (name === 'NotAllowedError') {
-        setErrorText('Microphone permission was blocked. Allow microphone access or type below.');
-        setLiveMode(false);
+    void voiceCaptureRef.current.start().then((ok) => {
+      if (!ok) {
         liveModeRef.current = false;
+        setLiveMode(false);
         sessionStateRef.current = 'idle';
         setSessionState('idle');
         setShowTextInput(true);
       }
-    }
-  }, [sendUtterance, stopOutputPlayback, stopRecognition]);
+    });
+  }, [sendVoiceTurn]);
 
   startListeningRef.current = startRecognitionLoop;
 
   const toggleLiveVoice = async () => {
     setErrorText(null);
+
+    // If user already spoke into the mic, tapping again sends immediately!
+    if (liveMode && sessionState === 'listening' && voiceCaptureRef.current?.hasCapturedSpeech()) {
+      voiceCaptureRef.current.commitUtterance();
+      return;
+    }
+
     if (liveMode) {
       liveModeRef.current = false;
       setLiveMode(false);
@@ -1018,22 +1018,12 @@ export function VoiceCompanion({
       return;
     }
 
-    if (!speechRecSupported) {
-      setErrorText(
-        'Speech recognition is not supported in this browser. Try Chrome, Edge, or Safari—or chat using text below!'
-      );
-      setShowTextInput(true);
-      return;
-    }
-
     // Unlock audio context immediately on user click for instant playback
     void ensureOutputAudioContext();
 
-    const micOk = await ensureMicPermissionAndMeter();
-    if (!micOk) return;
-
     if (sessionState === 'speaking') {
       handleInterrupt();
+      return;
     }
 
     liveModeRef.current = true;
@@ -1110,9 +1100,13 @@ export function VoiceCompanion({
     sessionState === 'listening'
       ? interimTranscript
         ? `"${interimTranscript}"`
-        : 'Listening... go ahead and speak'
+        : speechDetected
+          ? 'Hearing you... pause (or tap mic) to send'
+          : 'Listening... go ahead and speak'
       : sessionState === 'thinking'
-        ? 'ORBITS is thinking...'
+        ? interimTranscript
+          ? `Heard: "${interimTranscript}"`
+          : 'ORBITS is listening & thinking...'
         : sessionState === 'speaking'
           ? 'ORBITS is speaking...'
           : EMOTION_LABELS[displayedEmotion];

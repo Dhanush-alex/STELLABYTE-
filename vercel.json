@@ -25,6 +25,9 @@
     "api/companion/turn.ts": {
       "maxDuration": 60
     },
+    "api/companion/voice-turn.ts": {
+      "maxDuration": 60
+    },
     "api/push/config.ts": {
       "maxDuration": 15
     },

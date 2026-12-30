@@ -105,6 +105,24 @@ export const companionSpeakRequestSchema = z.object({
   emotion: z.enum(COMPANION_EMOTIONS).optional(),
 });
 
+export const companionVoiceTurnRequestSchema = z.object({
+  audioBase64: z.string().min(128).max(4_000_000),
+  mimeType: z.string().min(5).max(80).optional(),
+  messages: z
+    .array(
+      z.object({
+        role: z.enum(['user', 'assistant']),
+        content: z.string().min(1).max(2000),
+      })
+    )
+    .max(24)
+    .optional(),
+  voice: z.enum(COMPANION_VOICES).optional(),
+  locale: z.enum(COMPANION_LOCALES).optional(),
+  clientNowMs: z.number().finite().optional(),
+  clientTzOffsetMin: z.number().finite().min(-840).max(840).optional(),
+});
+
 function sanitizeSpokenReply(raw: string): string {
   return raw
     .replace(/```[\s\S]*?```/g, '')
@@ -451,6 +469,231 @@ export async function streamNativeVoiceTurn(
 
   return {
     transcript: sanitizeSpokenReply(transcript),
+    audioChunks,
+  };
+}
+
+/**
+ * Direct audio-in -> audio-out live voice turn using gemini-4-live.
+ * Accepts raw 16kHz mono 16-bit LE PCM from ANY browser/phone mic (no flaky browser SpeechRecognition!).
+ */
+export async function streamNativeAudioToVoiceTurn(
+  input: {
+    audioBase64: string;
+    mimeType?: string;
+    messages: { role: 'user' | 'assistant'; content: string }[];
+    voice: CompanionVoiceId;
+    locale: CompanionLocale;
+    clientNowMs?: number;
+    clientTzOffsetMin?: number;
+  },
+  handlers: {
+    onUserTranscriptDelta: (text: string) => void;
+    onUserTranscriptComplete: (fullText: string) => void;
+    onTranscriptDelta: (text: string) => void;
+    onAudioChunk: (base64Pcm: string) => void;
+  },
+  isClosed: () => boolean
+): Promise<{ userTranscript: string; assistantTranscript: string; audioChunks: number }> {
+  const liveAi = createAudioClient();
+  const persona = VOICE_PERSONAS[input.voice];
+  const localeLabel = getLocaleLabel(input.locale);
+  const nowMs =
+    typeof input.clientNowMs === 'number' && Number.isFinite(input.clientNowMs)
+      ? input.clientNowMs
+      : Date.now();
+  const tzOffsetMin =
+    typeof input.clientTzOffsetMin === 'number' && Number.isFinite(input.clientTzOffsetMin)
+      ? input.clientTzOffsetMin
+      : 0;
+  const localRef = formatLocalReference(nowMs, tzOffsetMin);
+
+  const systemInstruction = [
+    `You are ORBITS, a fast, smart, warm AI voice companion inside STELLABYTE Y1. Your tone is ${persona.persona}.`,
+    `Speak naturally in ${localeLabel}. Current local date and time: ${localRef}.`,
+    'Never mention Gemini, Google, or underlying APIs.',
+    'Listen carefully to what the user actually said and answer directly, warmly, and naturally in 1 to 2 short sentences unless asked for more detail.',
+    'Do not read out tags, brackets, markdown, or emojis. Avoid cheesy filler about your own dots or screen.',
+    'If the user asks to set a reminder, warmly confirm you have set it for that time.',
+  ].join(' ');
+
+  let userTranscript = '';
+  let userTranscriptFinished = false;
+  let assistantTranscript = '';
+  let audioChunks = 0;
+  let resolveDone: (() => void) | null = null;
+  let rejectDone: ((err: unknown) => void) | null = null;
+  let settled = false;
+
+  const done = new Promise<void>((resolve, reject) => {
+    resolveDone = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    rejectDone = (err: unknown) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+  });
+
+  const finalizeUserTranscript = () => {
+    if (userTranscriptFinished) return;
+    userTranscriptFinished = true;
+    const clean = userTranscript.replace(/\s+/g, ' ').trim();
+    if (clean) {
+      handlers.onUserTranscriptComplete(clean);
+    }
+  };
+
+  let connectTimedOut = false;
+  let connectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const connectPromise = liveAi.live.connect({
+    model: COMPANION_LIVE_MODEL,
+    config: {
+      responseModalities: [Modality.AUDIO],
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName: input.voice },
+        },
+      },
+      systemInstruction,
+    },
+    callbacks: {
+      onmessage: (msg: LiveServerMessage) => {
+        if (isClosed() || connectTimedOut) {
+          resolveDone?.();
+          return;
+        }
+        const sc = msg.serverContent;
+        if (sc?.inputTranscription?.text) {
+          userTranscript += sc.inputTranscription.text;
+          handlers.onUserTranscriptDelta(sc.inputTranscription.text);
+        }
+        if (sc?.outputTranscription?.text) {
+          finalizeUserTranscript();
+          assistantTranscript += sc.outputTranscription.text;
+          handlers.onTranscriptDelta(sc.outputTranscription.text);
+        }
+        for (const part of sc?.modelTurn?.parts ?? []) {
+          if (part.inlineData?.data) {
+            finalizeUserTranscript();
+            audioChunks++;
+            handlers.onAudioChunk(part.inlineData.data);
+          }
+        }
+        if (sc?.turnComplete) {
+          finalizeUserTranscript();
+          resolveDone?.();
+        }
+      },
+      onerror: (err: unknown) => {
+        rejectDone?.(err instanceof Error ? err : new Error(String(err)));
+      },
+      onclose: () => {
+        finalizeUserTranscript();
+        resolveDone?.();
+      },
+    },
+  });
+
+  connectPromise
+    .then((lateSession) => {
+      if (connectTimedOut) {
+        try {
+          lateSession.close();
+        } catch {
+          // already closed
+        }
+      }
+    })
+    .catch(() => {
+      // handled below
+    });
+
+  let session: Awaited<typeof connectPromise>;
+  try {
+    session = await Promise.race([
+      connectPromise,
+      new Promise<never>((_, reject) => {
+        connectTimer = setTimeout(() => {
+          connectTimedOut = true;
+          reject(new Error('VOICE_CONNECT_TIMEOUT'));
+        }, 8_000);
+      }),
+    ]);
+  } finally {
+    if (connectTimer) {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+  }
+
+  const timeout = setTimeout(() => {
+    finalizeUserTranscript();
+    resolveDone?.();
+  }, 24_000);
+
+  const closePoll = setInterval(() => {
+    if (isClosed()) {
+      resolveDone?.();
+    }
+  }, 120);
+
+  try {
+    if (input.messages.length > 0) {
+      const turns = input.messages.slice(-10).map((msg) => ({
+        role: msg.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: msg.content }],
+      }));
+      session.sendClientContent({
+        turns,
+        turnComplete: false,
+      });
+    }
+
+    const pcm = Buffer.from(input.audioBase64, 'base64');
+    const mimeType =
+      input.mimeType && input.mimeType.startsWith('audio/pcm')
+        ? input.mimeType
+        : 'audio/pcm;rate=16000';
+
+    // Stream user audio in crisp 100ms (3200-byte) slices for low latency
+    const chunkSize = 3200;
+    for (let off = 0; off < pcm.length; off += chunkSize) {
+      if (isClosed()) break;
+      const slice = pcm.subarray(off, Math.min(off + chunkSize, pcm.length));
+      session.sendRealtimeInput({
+        audio: {
+          data: slice.toString('base64'),
+          mimeType,
+        },
+      });
+    }
+    if (!isClosed()) {
+      session.sendRealtimeInput({ audioStreamEnd: true });
+    }
+    await done;
+  } finally {
+    clearTimeout(timeout);
+    clearInterval(closePoll);
+    try {
+      session.close();
+    } catch {
+      // already closed
+    }
+  }
+
+  return {
+    userTranscript: userTranscript.replace(/\s+/g, ' ').trim(),
+    assistantTranscript: sanitizeSpokenReply(assistantTranscript),
     audioChunks,
   };
 }
