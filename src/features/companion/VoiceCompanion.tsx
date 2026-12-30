@@ -405,6 +405,7 @@ export function VoiceCompanion({
     }, 6500);
 
     if (liveModeRef.current) {
+      sessionStateRef.current = 'listening';
       setSessionState('listening');
       window.setTimeout(() => {
         if (
@@ -417,6 +418,7 @@ export function VoiceCompanion({
         }
       }, 120);
     } else {
+      sessionStateRef.current = 'idle';
       setSessionState('idle');
     }
   }, []);
@@ -832,10 +834,12 @@ export function VoiceCompanion({
     abortRef.current?.abort();
     stopOutputPlayback();
     if (liveModeRef.current) {
+      sessionStateRef.current = 'listening';
       setSessionState('listening');
       setReplyEmotion('listening');
       startListeningRef.current();
     } else {
+      sessionStateRef.current = 'idle';
       setSessionState('idle');
       setReplyEmotion('idle');
     }
@@ -849,15 +853,39 @@ export function VoiceCompanion({
       );
       setLiveMode(false);
       liveModeRef.current = false;
+      sessionStateRef.current = 'idle';
       setSessionState('idle');
+      setShowTextInput(true);
       return;
     }
 
     stopRecognition();
 
+    const isMobile =
+      typeof navigator !== 'undefined' && /android|iphone|ipad|ipod/i.test(navigator.userAgent);
+
+    const flushAndSend = () => {
+      if (transcriptTimerRef.current !== null) {
+        window.clearTimeout(transcriptTimerRef.current);
+        transcriptTimerRef.current = null;
+      }
+      if (interimTimerRef.current !== null) {
+        window.clearTimeout(interimTimerRef.current);
+        interimTimerRef.current = null;
+      }
+      const combined = `${pendingUtteranceRef.current} ${lastInterimRef.current}`.trim();
+      pendingUtteranceRef.current = '';
+      lastInterimRef.current = '';
+      if (!combined) return false;
+      stopRecognition();
+      void sendUtterance(combined);
+      return true;
+    };
+
     try {
       const rec = new Ctor();
-      rec.continuous = true;
+      // Mobile browsers (especially Android Chrome) capture far more reliably with single-utterance mode
+      rec.continuous = !isMobile;
       rec.interimResults = true;
       rec.lang = localeRef.current;
 
@@ -879,6 +907,7 @@ export function VoiceCompanion({
         if ((interim.trim() || finalChunk.trim()) && sessionStateRef.current === 'speaking') {
           abortRef.current?.abort();
           stopOutputPlayback();
+          sessionStateRef.current = 'listening';
           setSessionState('listening');
         }
 
@@ -893,16 +922,12 @@ export function VoiceCompanion({
           if (interimTimerRef.current !== null) {
             window.clearTimeout(interimTimerRef.current);
           }
-          // Mobile browsers sometimes leave speech stuck in interim without firing isFinal
+          // Auto-send if browser leaves speech stuck in interim without firing isFinal
           interimTimerRef.current = window.setTimeout(() => {
-            const combined = `${pendingUtteranceRef.current} ${lastInterimRef.current}`.trim();
-            pendingUtteranceRef.current = '';
-            lastInterimRef.current = '';
-            if (combined && sessionStateRef.current === 'listening') {
-              stopRecognition();
-              void sendUtterance(combined);
+            if (sessionStateRef.current === 'listening') {
+              flushAndSend();
             }
-          }, 1450);
+          }, 1100);
         }
 
         if (finalChunk.trim()) {
@@ -918,12 +943,7 @@ export function VoiceCompanion({
           }
           // Snappy 320ms pause before sending for fast live dialogue
           transcriptTimerRef.current = window.setTimeout(() => {
-            const toSend = pendingUtteranceRef.current.trim();
-            pendingUtteranceRef.current = '';
-            if (toSend) {
-              stopRecognition();
-              void sendUtterance(toSend);
-            }
+            flushAndSend();
           }, 320);
         }
       };
@@ -935,12 +955,28 @@ export function VoiceCompanion({
           setErrorText('Microphone permission is required for live chat with ORBITS.');
           setLiveMode(false);
           liveModeRef.current = false;
+          sessionStateRef.current = 'idle';
           setSessionState('idle');
+          setShowTextInput(true);
+        } else if (errCode === 'audio-capture') {
+          setErrorText('No microphone signal detected. Check your mic or type below.');
+          setShowTextInput(true);
+        } else if (errCode === 'network') {
+          setErrorText('Voice recognition needs an active connection. Try again or type below.');
+          setShowTextInput(true);
+        } else if (errCode === 'language-not-supported') {
+          setErrorText('Selected voice language is not supported here. Try switching to English (US).');
         }
       };
 
       rec.onend = () => {
         recognitionRef.current = null;
+        // CRITICAL: Always flush and send any captured speech BEFORE restarting recognition,
+        // otherwise stopRecognition() would erase pendingUtteranceRef / lastInterimRef!
+        if (openRef.current && sessionStateRef.current === 'listening') {
+          const sent = flushAndSend();
+          if (sent) return;
+        }
         if (openRef.current && liveModeRef.current && sessionStateRef.current === 'listening') {
           window.setTimeout(() => {
             if (openRef.current && liveModeRef.current && sessionStateRef.current === 'listening') {
@@ -952,8 +988,16 @@ export function VoiceCompanion({
 
       recognitionRef.current = rec;
       rec.start();
-    } catch {
-      // Ignore duplicate start errors
+    } catch (err) {
+      const name = err && typeof err === 'object' && 'name' in err ? String(err.name) : '';
+      if (name === 'NotAllowedError') {
+        setErrorText('Microphone permission was blocked. Allow microphone access or type below.');
+        setLiveMode(false);
+        liveModeRef.current = false;
+        sessionStateRef.current = 'idle';
+        setSessionState('idle');
+        setShowTextInput(true);
+      }
     }
   }, [sendUtterance, stopOutputPlayback, stopRecognition]);
 
@@ -967,6 +1011,7 @@ export function VoiceCompanion({
       stopRecognition();
       stopMicMeter();
       if (sessionState === 'listening') {
+        sessionStateRef.current = 'idle';
         setSessionState('idle');
         setReplyEmotion('idle');
       }
@@ -992,6 +1037,7 @@ export function VoiceCompanion({
     }
 
     liveModeRef.current = true;
+    sessionStateRef.current = 'listening';
     setLiveMode(true);
     setSessionState('listening');
     setReplyEmotion('listening');
