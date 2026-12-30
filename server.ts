@@ -21,6 +21,12 @@ import {
   shouldSearchWeb,
   type WebSearchResult,
 } from './server/webSearch.ts';
+import {
+  companionChatRequestSchema,
+  companionSpeakRequestSchema,
+  generateCompanionReply,
+  synthesizeCompanionSpeech,
+} from './server/companionCore.ts';
 import { VALIDATION_LIMITS } from './src/lib/validation.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -295,6 +301,53 @@ app.post('/api/chat/memory', async (req: Request, res: Response) => {
       error instanceof Error ? error.message : String(error)
     );
     res.json({ memories: [] });
+  }
+});
+
+app.post('/api/companion/chat', async (req: Request, res: Response) => {
+  const parsed = companionChatRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ code: 'INVALID_REQUEST', message: 'Invalid voice chat payload.' });
+    return;
+  }
+
+  try {
+    const result = await generateCompanionReply({
+      messages: parsed.data.messages,
+      voice: parsed.data.voice ?? 'Zephyr',
+      locale: parsed.data.locale ?? 'en-US',
+    });
+    res.json(result);
+  } catch (error) {
+    const formatted = formatModelError(error);
+    res.status(formatted.status).json(formatted);
+  }
+});
+
+app.post('/api/companion/speak', async (req: Request, res: Response) => {
+  const parsed = companionSpeakRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ code: 'INVALID_REQUEST', message: 'Invalid speech synthesis payload.' });
+    return;
+  }
+
+  try {
+    const result = await synthesizeCompanionSpeech({
+      text: parsed.data.text,
+      voice: parsed.data.voice ?? 'Zephyr',
+      locale: parsed.data.locale ?? 'en-US',
+      emotion: parsed.data.emotion ?? 'happy',
+    });
+    res.json(result);
+  } catch (error) {
+    console.error(
+      '[STELLABYTE Y1 companion speak error]:',
+      error instanceof Error ? error.message : String(error)
+    );
+    res.status(502).json({
+      code: 'SPEECH_UNAVAILABLE',
+      message: 'Voice audio is temporarily unavailable.',
+    });
   }
 });
 

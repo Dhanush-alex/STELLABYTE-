@@ -15,6 +15,12 @@
     },
     "api/chat/memory.ts": {
       "maxDuration": 30
+    },
+    "api/companion/chat.ts": {
+      "maxDuration": 30
+    },
+    "api/companion/speak.ts": {
+      "maxDuration": 30
     }
   },
   "rewrites": [

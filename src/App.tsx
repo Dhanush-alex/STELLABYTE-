@@ -23,6 +23,7 @@ import { CommandPalette } from './components/CommandPalette.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { MarkdownMessage } from './components/MarkdownMessage.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
+import { VoiceCompanion } from './features/companion/VoiceCompanion.tsx';
 import {
   extractMemories,
   generateChatTitle,
@@ -172,6 +173,7 @@ export default function App() {
   const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
   const [headerTitleDraft, setHeaderTitleDraft] = useState('');
   const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
+  const [companionOpen, setCompanionOpen] = useState(false);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -1256,6 +1258,20 @@ export default function App() {
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
+              onClick={() => setCompanionOpen(true)}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[var(--sb-ink-secondary)] hover:bg-[var(--sb-surface-hover)] hover:text-[var(--sb-ink)] transition-colors whitespace-nowrap"
+              title="Open Live Voice Dot Companion"
+              aria-label="Open Live Voice Dot Companion"
+            >
+              <span className="flex items-center gap-0.5" aria-hidden="true">
+                <span className="h-1.5 w-1.5 rounded-full bg-[#addaff]" />
+                <span className="h-2 w-2 rounded-full bg-[#f8c6e2]" />
+                <span className="h-1.5 w-1.5 rounded-full bg-[#b6ebda]" />
+              </span>
+              <span className="hidden sm:inline">Voice</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setCommandPaletteOpen(true)}
               className="inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[var(--sb-ink-secondary)] hover:bg-[var(--sb-surface-hover)] hover:text-[var(--sb-ink)] transition-colors whitespace-nowrap"
               title="Quick search & commands (Ctrl/Cmd + K)"
@@ -1693,6 +1709,9 @@ export default function App() {
           />
         </div>
       ) : null}
+
+      {/* Isolated Live Voice Dot Companion */}
+      <VoiceCompanion open={companionOpen} onClose={() => setCompanionOpen(false)} />
     </div>
   );
 }

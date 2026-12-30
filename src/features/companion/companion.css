@@ -1,0 +1,79 @@
+/* Scoped styles exclusively for the isolated Dot AI Companion feature */
+
+.sb-companion-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  background:
+    radial-gradient(60% 50% at 50% 34%, var(--companion-glow, rgba(173, 218, 255, 0.25)) 0%, transparent 72%),
+    radial-gradient(50% 42% at 20% 82%, rgba(248, 198, 226, 0.16) 0%, transparent 72%),
+    radial-gradient(50% 42% at 84% 80%, rgba(182, 235, 218, 0.16) 0%, transparent 72%),
+    #111524;
+  color: #f4f2fb;
+  animation: sb-companion-fade-in 260ms ease-out;
+}
+
+:root:not(.dark) .sb-companion-overlay {
+  background:
+    radial-gradient(65% 52% at 50% 34%, var(--companion-glow, rgba(173, 218, 255, 0.42)) 0%, transparent 74%),
+    radial-gradient(50% 42% at 15% 84%, rgba(255, 206, 228, 0.34) 0%, transparent 72%),
+    radial-gradient(50% 42% at 86% 80%, rgba(186, 240, 222, 0.32) 0%, transparent 72%),
+    #faf7fc;
+  color: #2b2740;
+}
+
+@keyframes sb-companion-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.sb-companion-surface {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  backdrop-filter: blur(12px);
+}
+
+:root:not(.dark) .sb-companion-surface {
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(43, 39, 64, 0.1);
+  backdrop-filter: blur(12px);
+}
+
+.sb-companion-muted {
+  color: rgba(244, 242, 251, 0.68);
+}
+
+:root:not(.dark) .sb-companion-muted {
+  color: rgba(43, 39, 64, 0.64);
+}
+
+@keyframes sb-companion-mic-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(248, 198, 226, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 18px rgba(248, 198, 226, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(248, 198, 226, 0);
+  }
+}
+
+.sb-companion-mic-active {
+  animation: sb-companion-mic-pulse 1.6s ease-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sb-companion-overlay,
+  .sb-companion-mic-active {
+    animation: none;
+  }
+}
