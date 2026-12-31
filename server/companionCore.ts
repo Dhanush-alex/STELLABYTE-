@@ -659,14 +659,30 @@ export async function streamNativeAudioToVoiceTurn(
       });
     }
 
-    const pcm = Buffer.from(input.audioBase64, 'base64');
+    const rawPcm = Buffer.from(input.audioBase64, 'base64');
+    // Normalize quiet microphone recordings gently so soft words are understood clearly
+    let peak = 0;
+    for (let i = 0; i + 1 < rawPcm.length; i += 2) {
+      const a = Math.abs(rawPcm.readInt16LE(i));
+      if (a > peak) peak = a;
+    }
+    let pcm = rawPcm;
+    if (peak > 40 && peak < 14000) {
+      const gain = Math.min(8, 22000 / peak);
+      pcm = Buffer.alloc(rawPcm.length);
+      for (let i = 0; i + 1 < rawPcm.length; i += 2) {
+        const scaled = Math.max(-32768, Math.min(32767, Math.round(rawPcm.readInt16LE(i) * gain)));
+        pcm.writeInt16LE(scaled, i);
+      }
+    }
+
     const mimeType =
       input.mimeType && input.mimeType.startsWith('audio/pcm')
         ? input.mimeType
         : 'audio/pcm;rate=16000';
 
-    // Stream user audio in crisp 100ms (3200-byte) slices for low latency
-    const chunkSize = 3200;
+    // Stream user audio in 500ms (16000-byte) slices for low framing overhead and crisp timing
+    const chunkSize = 16000;
     for (let off = 0; off < pcm.length; off += chunkSize) {
       if (isClosed()) break;
       const slice = pcm.subarray(off, Math.min(off + chunkSize, pcm.length));

@@ -1,8 +1,9 @@
 const TARGET_SAMPLE_RATE = 16000;
-const MAX_UTTERANCE_SECONDS = 16;
-const SILENCE_SEND_MS = 1050;
-const MIN_SPEECH_MS = 280;
-const PRE_ROLL_CHUNKS = 3;
+const PROCESSOR_BUFFER_SIZE = 2048; // ~46ms at 44.1kHz / ~43ms at 48kHz (snappy & responsive)
+const MAX_UTTERANCE_SECONDS = 18;
+const SILENCE_SEND_MS = 780; // Balanced pause: won't cut you off mid-thought, won't feel sluggish
+const MIN_SPEECH_MS = 140; // Captures even short words like "Hi", "Yes", "Wait", "Thanks"
+const PRE_ROLL_CHUNKS = 8; // ~370ms before speech starts so first syllable is never clipped
 
 export interface VoiceCaptureCallbacks {
   onLevel: (level: number, hasSpeech: boolean) => void;
@@ -10,7 +11,7 @@ export interface VoiceCaptureCallbacks {
   onError: (message: string) => void;
 }
 
-function downsampleToInt16Pcm(
+function downsampleToNormalizedInt16Pcm(
   chunks: Float32Array[],
   inputSampleRate: number
 ): Int16Array {
@@ -25,31 +26,50 @@ function downsampleToInt16Pcm(
     offset += c.length;
   }
 
+  let downsampled: Float32Array;
   if (inputSampleRate === TARGET_SAMPLE_RATE) {
-    const out = new Int16Array(merged.length);
-    for (let i = 0; i < merged.length; i++) {
-      const s = Math.max(-1, Math.min(1, merged[i]));
-      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    downsampled = merged;
+  } else {
+    const ratio = inputSampleRate / TARGET_SAMPLE_RATE;
+    const outLength = Math.max(1, Math.floor(merged.length / ratio));
+    downsampled = new Float32Array(outLength);
+
+    // Bucket-average downsampling for clean anti-aliased speech
+    for (let i = 0; i < outLength; i++) {
+      const start = Math.floor(i * ratio);
+      const end = Math.min(merged.length, Math.floor((i + 1) * ratio));
+      let sum = 0;
+      let count = 0;
+      for (let j = start; j < end; j++) {
+        sum += merged[j];
+        count++;
+      }
+      downsampled[i] = count > 0 ? sum / count : merged[start] ?? 0;
     }
-    return out;
   }
 
-  const ratio = inputSampleRate / TARGET_SAMPLE_RATE;
-  const outLength = Math.max(1, Math.floor(merged.length / ratio));
-  const out = new Int16Array(outLength);
+  // Remove subtle DC offset from laptop/phone mics
+  let mean = 0;
+  for (let i = 0; i < downsampled.length; i++) {
+    mean += downsampled[i];
+  }
+  mean /= downsampled.length;
 
-  // Average samples in each bucket for clean anti-aliased downsampling
-  for (let i = 0; i < outLength; i++) {
-    const start = Math.floor(i * ratio);
-    const end = Math.min(merged.length, Math.floor((i + 1) * ratio));
-    let sum = 0;
-    let count = 0;
-    for (let j = start; j < end; j++) {
-      sum += merged[j];
-      count++;
-    }
-    const sample = count > 0 ? sum / count : merged[start] ?? 0;
-    const clamped = Math.max(-1, Math.min(1, sample));
+  // Compute peak amplitude so quiet voices get gently boosted for crystal-clear accuracy
+  let peak = 0;
+  for (let i = 0; i < downsampled.length; i++) {
+    const centered = downsampled[i] - mean;
+    const abs = Math.abs(centered);
+    if (abs > peak) peak = abs;
+  }
+
+  const targetPeak = 0.72;
+  const gain = peak > 0.002 ? Math.min(10, Math.max(0.85, targetPeak / peak)) : 1;
+
+  const out = new Int16Array(downsampled.length);
+  for (let i = 0; i < downsampled.length; i++) {
+    const boosted = (downsampled[i] - mean) * gain;
+    const clamped = Math.max(-1, Math.min(1, boosted));
     out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
   }
   return out;
@@ -67,9 +87,8 @@ function int16ToBase64(samples: Int16Array): string {
 }
 
 /**
- * Universal microphone recorder with ambient-noise-calibrated Voice Activity Detection (VAD),
- * 350ms pre-roll (never clips the first word), and direct 16kHz mono 16-bit PCM output.
- * Works across Android Chrome, iOS Safari, Desktop Chrome, Edge, Firefox, and Brave.
+ * Universal microphone capture with sensitive, non-poisoning Voice Activity Detection (VAD),
+ * ~370ms pre-roll, automatic quiet-voice normalization, and direct 16kHz mono 16-bit PCM output.
  */
 export class OrbitVoiceCapture {
   private stream: MediaStream | null = null;
@@ -84,7 +103,7 @@ export class OrbitVoiceCapture {
   private speechMs = 0;
   private silenceMs = 0;
   private recordedMs = 0;
-  private noiseFloor = 0.008;
+  private noiseFloor = 0.004;
   private paused = true;
   private stopped = false;
 
@@ -133,7 +152,7 @@ export class OrbitVoiceCapture {
       }
 
       const source = ctx.createMediaStreamSource(stream);
-      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const processor = ctx.createScriptProcessor(PROCESSOR_BUFFER_SIZE, 1, 1);
       const silentGain = ctx.createGain();
       silentGain.gain.value = 0;
 
@@ -150,15 +169,20 @@ export class OrbitVoiceCapture {
         const rms = Math.sqrt(sum / frame.length);
         const frameMs = (frame.length / ctx.sampleRate) * 1000;
 
-        // Smooth ambient noise floor estimate while not actively speaking
+        // Asymmetric noise-floor tracker: drops fast in quiet rooms, rises very slowly
+        // and stays capped low so soft speech can NEVER poison its own threshold!
         if (!this.speaking) {
-          this.noiseFloor = this.noiseFloor * 0.92 + Math.min(rms, 0.04) * 0.08;
+          if (rms < this.noiseFloor) {
+            this.noiseFloor = this.noiseFloor * 0.8 + rms * 0.2;
+          } else {
+            this.noiseFloor = Math.min(0.014, this.noiseFloor * 0.992 + rms * 0.008);
+          }
         }
 
-        const speechThreshold = Math.max(0.017, this.noiseFloor * 2.5);
+        const speechThreshold = Math.max(0.0075, Math.min(0.028, this.noiseFloor * 1.9 + 0.002));
         const isLoud = rms > speechThreshold;
 
-        const visualLevel = Math.min(1, Math.max(0, (rms - 0.008) * 6.5));
+        const visualLevel = Math.min(1, Math.max(0, (rms - 0.003) * 9.5));
         this.callbacks.onLevel(visualLevel, this.speaking || isLoud);
 
         if (!this.speaking) {
@@ -180,7 +204,7 @@ export class OrbitVoiceCapture {
           return;
         }
 
-        // Actively recording speech
+        // Actively recording speech (keep natural pause tail intact so final consonants aren't clipped)
         this.recorded.push(frame);
         this.recordedMs += frameMs;
         if (isLoud) {
@@ -193,7 +217,7 @@ export class OrbitVoiceCapture {
         const hitMax = this.recordedMs >= MAX_UTTERANCE_SECONDS * 1000;
         const finishedSpeaking =
           this.silenceMs >= SILENCE_SEND_MS && this.speechMs >= MIN_SPEECH_MS;
-        const falseStart = this.silenceMs >= 900 && this.speechMs < MIN_SPEECH_MS;
+        const falseStart = this.silenceMs >= 950 && this.speechMs < MIN_SPEECH_MS;
 
         if (falseStart) {
           this.resetBuffers();
@@ -257,11 +281,11 @@ export class OrbitVoiceCapture {
   }
 
   hasCapturedSpeech(): boolean {
-    return this.speaking && this.speechMs >= 160 && this.recorded.length > 0;
+    return this.speaking && this.speechMs >= 80 && this.recorded.length > 0;
   }
 
   commitUtterance(): boolean {
-    if (!this.ctx || this.recorded.length === 0 || this.speechMs < 160) {
+    if (!this.ctx || this.recorded.length === 0 || this.speechMs < 80) {
       this.resetBuffers();
       return false;
     }
@@ -272,9 +296,8 @@ export class OrbitVoiceCapture {
     this.resetBuffers();
     this.callbacks.onLevel(0, false);
 
-    const pcm16 = downsampleToInt16Pcm(chunks, sampleRate);
+    const pcm16 = downsampleToNormalizedInt16Pcm(chunks, sampleRate);
     if (pcm16.length < 1600) {
-      // Less than 100ms of audio — ignore noise spike
       this.paused = false;
       return false;
     }
