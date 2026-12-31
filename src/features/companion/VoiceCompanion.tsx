@@ -2,6 +2,7 @@ import './companion.css';
 import {
   Bell,
   Keyboard,
+  LayoutGrid,
   Mic,
   MicOff,
   PhoneOff,
@@ -72,7 +73,18 @@ export function VoiceCompanion({
   onDeleteReminder,
   onPreviewNotification,
 }: VoiceCompanionProps) {
-  const [voiceId, setVoiceId] = useState<CompanionVoiceId>('Zephyr');
+  const [voiceId, setVoiceId] = useState<CompanionVoiceId>(() => {
+    try {
+      const saved = localStorage.getItem('stellabyte-active-orbit-v1');
+      if (COMPANION_VOICE_OPTIONS.some((v) => v.id === saved)) {
+        return saved as CompanionVoiceId;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'Zephyr';
+  });
+  const [hasChosenOrbit, setHasChosenOrbit] = useState(false);
   const [locale, setLocale] = useState<CompanionLocale>('en-US');
   const [sessionState, setSessionState] = useState<SessionState>('idle');
   const [replyEmotion, setReplyEmotion] = useState<CompanionEmotion>('idle');
@@ -1034,9 +1046,16 @@ export function VoiceCompanion({
     startRecognitionLoop();
   };
 
-  // Switch tone or accent smoothly while preserving conversation context
+  // Switch ORBIT smoothly while preserving conversation context
   const handleSelectVoice = (nextVoice: CompanionVoiceId) => {
     setVoiceId(nextVoice);
+    voiceRef.current = nextVoice;
+    setHasChosenOrbit(true);
+    try {
+      localStorage.setItem('stellabyte-active-orbit-v1', nextVoice);
+    } catch {
+      // ignore storage errors
+    }
     if (sessionState === 'idle') {
       setReplyEmotion('happy');
       if (emotionResetTimerRef.current !== null) {
@@ -1047,6 +1066,13 @@ export function VoiceCompanion({
       }, 2200);
     }
   };
+
+  // Show the 4-option chooser again whenever ORBITS is freshly reopened
+  useEffect(() => {
+    if (!open) {
+      setHasChosenOrbit(false);
+    }
+  }, [open]);
 
   const handleSelectLocale = (nextLocale: CompanionLocale) => {
     setLocale(nextLocale);
@@ -1129,13 +1155,28 @@ export function VoiceCompanion({
           />
           <div className="min-w-0">
             <h2 className="truncate font-display text-sm font-semibold tracking-wider">
-              ORBITS
+              {hasChosenOrbit ? `ORBITS · ${activeVoice.name}` : 'ORBITS'}
             </h2>
-            <p className="sb-companion-muted truncate text-[11px]">{activeVoice.tagline}</p>
+            <p className="sb-companion-muted truncate text-[11px]">
+              {hasChosenOrbit ? activeVoice.tagline : 'Choose your companion'}
+            </p>
           </div>
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
+          {hasChosenOrbit ? (
+            <button
+              type="button"
+              onClick={() => setHasChosenOrbit(false)}
+              className="sb-companion-surface flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-medium hover:opacity-85 transition-opacity"
+              aria-label="Choose from all 4 ORBITS"
+              title="All 4 ORBITS"
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">All 4</span>
+            </button>
+          ) : null}
+
           {/* English Accent / Locale Selector */}
           <label className="sb-companion-surface flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium">
             <span className="sr-only">Select English accent</span>
@@ -1182,105 +1223,161 @@ export function VoiceCompanion({
         </div>
       </header>
 
-      {/* Main Centered ORBITS Stage */}
-      <main className="flex min-h-0 flex-1 flex-col items-center justify-center px-4 pb-2">
-        <div className="relative flex flex-col items-center">
-          <DotCharacter
-            emotion={displayedEmotion}
-            audioLevel={audioLevel}
-            palette={activeVoice.palette}
-            size={characterSize}
-          />
+      {!hasChosenOrbit ? (
+        /* 4-ORBIT Chooser Screen: pick one to bring forward; the other 3 wait neatly at the side */
+        <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 pb-8 pt-2">
+          <div className="mx-auto flex w-full max-w-[780px] flex-col items-center text-center">
+            <h1 className="font-display text-2xl font-semibold tracking-tight sm:text-3xl">
+              Choose your ORBIT
+            </h1>
+            <p className="sb-companion-muted mt-1.5 max-w-[420px] text-xs sm:text-sm leading-relaxed">
+              Pick one to talk with. Only your chosen ORBIT stays center stage—the other three stay right at the side whenever you want to switch.
+            </p>
 
-          {/* Subtle status badge */}
-          <div className="mt-2 flex flex-col items-center gap-1.5">
-            <div className="flex items-center gap-2 text-xs font-medium tracking-wide">
-              <span
-                className="h-2 w-2 rounded-full transition-colors"
-                style={{
-                  backgroundColor:
-                    sessionState === 'listening'
-                      ? '#8ef0c8'
-                      : sessionState === 'speaking'
-                        ? activeVoice.palette.chip
-                        : sessionState === 'thinking'
-                          ? '#ffd9a8'
-                          : 'rgba(200, 195, 225, 0.55)',
-                }}
-                aria-hidden="true"
-              />
-              <span className="sb-companion-muted max-w-[320px] sm:max-w-[440px] truncate text-center">
-                {statusText}
-              </span>
+            <div
+              className="mt-7 grid w-full grid-cols-2 gap-3.5 sm:grid-cols-4 sm:gap-4"
+              role="radiogroup"
+              aria-label="Choose an ORBIT"
+            >
+              {COMPANION_VOICE_OPTIONS.map((opt) => {
+                const isLast = opt.id === voiceId;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isLast}
+                    onClick={() => handleSelectVoice(opt.id)}
+                    className="sb-companion-surface sb-orbit-picker-card group relative flex flex-col items-center rounded-3xl px-3 py-5 text-center transition-all duration-200 hover:-translate-y-1 hover:scale-[1.02] active:scale-[0.98]"
+                    style={{
+                      boxShadow: isLast ? `0 0 0 1.5px ${opt.palette.chip}` : undefined,
+                    }}
+                  >
+                    {isLast ? (
+                      <span
+                        className="absolute right-3 top-3 rounded-full px-2 py-0.5 text-[10px] font-semibold text-[#232036]"
+                        style={{ backgroundColor: opt.palette.chip }}
+                      >
+                        Last
+                      </span>
+                    ) : null}
+                    <div className="pointer-events-none flex items-center justify-center">
+                      <DotCharacter
+                        emotion={isLast ? 'happy' : 'idle'}
+                        audioLevel={0}
+                        palette={opt.palette}
+                        size={characterSize < 280 ? 84 : 104}
+                      />
+                    </div>
+                    <span className="mt-2 font-display text-sm font-semibold tracking-wide">
+                      {opt.name}
+                    </span>
+                    <span className="sb-companion-muted mt-0.5 text-[11px]">
+                      {opt.tagline}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
-            {reminderBadgeText ? (
-              <div
-                className="flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold text-[#232036] shadow-md"
-                style={{ backgroundColor: activeVoice.palette.chip }}
-              >
-                <Bell className="h-3 w-3" />
-                <span>{reminderBadgeText}</span>
-              </div>
-            ) : null}
           </div>
+        </main>
+      ) : (
+        <>
+          {/* Main Focused Stage: ONLY the chosen ORBIT */}
+          <main className="relative flex min-h-0 flex-1 flex-col items-center justify-center px-4 pb-2 pr-14 sm:pr-4">
+            <div className="relative flex flex-col items-center">
+              <DotCharacter
+                emotion={displayedEmotion}
+                audioLevel={audioLevel}
+                palette={activeVoice.palette}
+                size={characterSize}
+              />
 
-          {/* Last spoken line (clean, gentle subtitle) */}
-          <div className="mt-3 min-h-[3.2rem] max-w-[520px] px-3 text-center">
-            {errorText ? (
-              <p className="text-xs sm:text-sm leading-relaxed text-rose-400">{errorText}</p>
-            ) : lastAssistantMessage ? (
-              <p className="text-sm sm:text-[15px] leading-relaxed opacity-92">
-                {lastAssistantMessage.content}
-              </p>
-            ) : (
-              <p className="sb-companion-muted text-xs sm:text-sm leading-relaxed">
-                Tap the microphone to talk live with ORBITS.
-              </p>
-            )}
-          </div>
-        </div>
-      </main>
-
-      {/* Bottom Tone Selector & Controls Dock */}
-      <footer className="shrink-0 px-4 pb-5 pt-2 sm:px-6 sm:pb-6">
-        <div className="mx-auto flex w-full max-w-[560px] flex-col items-center gap-3.5">
-          {/* 4 Switchable ORBITS Tones */}
-          <div
-            className="flex flex-wrap items-center justify-center gap-2"
-            role="radiogroup"
-            aria-label="Choose ORBITS tone"
-          >
-            {COMPANION_VOICE_OPTIONS.map((v) => {
-              const selected = v.id === voiceId;
-              return (
-                <button
-                  key={v.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  onClick={() => handleSelectVoice(v.id)}
-                  className={`sb-companion-surface flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium transition-all ${
-                    selected ? 'scale-[1.03]' : 'opacity-72 hover:opacity-100'
-                  }`}
-                  style={
-                    selected
-                      ? {
-                          boxShadow: `0 0 0 2px ${v.palette.chip}`,
-                        }
-                      : undefined
-                  }
-                  title={v.tagline}
-                >
+              {/* Subtle status badge */}
+              <div className="mt-2 flex flex-col items-center gap-1.5">
+                <div className="flex items-center gap-2 text-xs font-medium tracking-wide">
                   <span
-                    className="h-2.5 w-2.5 rounded-full"
-                    style={{ backgroundColor: v.palette.chip }}
+                    className="h-2 w-2 rounded-full transition-colors"
+                    style={{
+                      backgroundColor:
+                        sessionState === 'listening'
+                          ? '#8ef0c8'
+                          : sessionState === 'speaking'
+                            ? activeVoice.palette.chip
+                            : sessionState === 'thinking'
+                              ? '#ffd9a8'
+                              : 'rgba(200, 195, 225, 0.55)',
+                    }}
                     aria-hidden="true"
                   />
-                  <span>{v.name}</span>
+                  <span className="sb-companion-muted max-w-[280px] sm:max-w-[420px] truncate text-center">
+                    {statusText}
+                  </span>
+                </div>
+                {reminderBadgeText ? (
+                  <div
+                    className="flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold text-[#232036] shadow-md"
+                    style={{ backgroundColor: activeVoice.palette.chip }}
+                  >
+                    <Bell className="h-3 w-3" />
+                    <span>{reminderBadgeText}</span>
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Last spoken line (clean, gentle subtitle) */}
+              <div className="mt-3 min-h-[3.2rem] max-w-[500px] px-3 text-center">
+                {errorText ? (
+                  <p className="text-xs sm:text-sm leading-relaxed text-rose-400">{errorText}</p>
+                ) : lastAssistantMessage ? (
+                  <p className="text-sm sm:text-[15px] leading-relaxed opacity-92">
+                    {lastAssistantMessage.content}
+                  </p>
+                ) : (
+                  <p className="sb-companion-muted text-xs sm:text-sm leading-relaxed">
+                    Tap the microphone to talk live with {activeVoice.name}.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Other 3 ORBITS tucked neatly at the right side for one-tap switching */}
+            <aside
+              className="sb-orbit-side-rail fixed right-2.5 top-1/2 z-10 flex flex-col items-center gap-2.5 sm:right-5 sm:gap-3"
+              aria-label="Switch to another ORBIT"
+            >
+              {COMPANION_VOICE_OPTIONS.filter((v) => v.id !== voiceId).map((other) => (
+                <button
+                  key={other.id}
+                  type="button"
+                  onClick={() => handleSelectVoice(other.id)}
+                  className="sb-companion-surface group relative flex flex-col items-center justify-center rounded-2xl p-2 transition-all duration-200 hover:-translate-x-0.5 hover:scale-105 active:scale-95 sm:w-[68px] sm:py-2.5"
+                  title={`Switch to ${other.name} (${other.tagline})`}
+                  aria-label={`Switch to ${other.name}`}
+                >
+                  <span
+                    className="relative flex h-8 w-8 items-center justify-center rounded-full shadow-sm sm:h-9 sm:w-9"
+                    style={{
+                      background: `radial-gradient(circle at 35% 30%, #ffffff 0%, ${other.palette.chip} 58%, ${other.palette.chip} 100%)`,
+                    }}
+                    aria-hidden="true"
+                  >
+                    <span className="flex gap-1.5">
+                      <span className="h-1 w-1 rounded-full bg-[#2b2740]" />
+                      <span className="h-1 w-1 rounded-full bg-[#2b2740]" />
+                    </span>
+                  </span>
+                  <span className="sb-companion-muted mt-1 hidden text-[10px] font-medium tracking-wide group-hover:opacity-100 sm:block">
+                    {other.name}
+                  </span>
                 </button>
-              );
-            })}
-          </div>
+              ))}
+            </aside>
+          </main>
+
+          {/* Bottom Controls Dock (clean & distraction-free — only active ORBIT shown) */}
+          <footer className="shrink-0 px-4 pb-5 pt-2 sm:px-6 sm:pb-6">
+            <div className="mx-auto flex w-full max-w-[560px] flex-col items-center gap-3.5">
 
           {/* Expandable Text Conversation Bar */}
           {showTextInput ? (
@@ -1379,8 +1476,10 @@ export function VoiceCompanion({
               <PhoneOff className="h-5 w-5" />
             </button>
           </div>
-        </div>
-      </footer>
+            </div>
+          </footer>
+        </>
+      )}
 
       <OrbitRemindersDrawer
         open={remindersOpen}
