@@ -1395,7 +1395,7 @@ export default function App() {
                 <span className="h-2 w-2 rounded-full bg-[#f8c6e2]" />
                 <span className="h-1.5 w-1.5 rounded-full bg-[#b6ebda]" />
               </span>
-              <span className="hidden sm:inline tracking-wide">ORBITS</span>
+              <span className="text-[11px] tracking-wide sm:text-xs">ORBITS</span>
             </button>
             <button
               type="button"

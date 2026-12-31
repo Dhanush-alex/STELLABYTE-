@@ -1163,27 +1163,27 @@ export function VoiceCompanion({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           {hasChosenOrbit ? (
             <button
               type="button"
               onClick={() => setHasChosenOrbit(false)}
-              className="sb-companion-surface flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-medium hover:opacity-85 transition-opacity"
+              className="sb-companion-surface flex h-9 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium hover:opacity-85 transition-opacity sm:gap-1.5 sm:px-3 sm:text-xs"
               aria-label="Choose from all 4 ORBITS"
               title="All 4 ORBITS"
             >
-              <LayoutGrid className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">All 4</span>
+              <LayoutGrid className="h-3.5 w-3.5 shrink-0" />
+              <span className="whitespace-nowrap">All 4</span>
             </button>
           ) : null}
 
           {/* English Accent / Locale Selector */}
-          <label className="sb-companion-surface flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-medium">
+          <label className="sb-companion-surface flex items-center gap-1 rounded-full px-2 py-1.5 text-xs font-medium sm:gap-1.5 sm:px-2.5">
             <span className="sr-only">Select English accent</span>
             <select
               value={locale}
               onChange={(e) => handleSelectLocale(e.target.value as CompanionLocale)}
-              className="bg-transparent text-xs font-medium focus:outline-none cursor-pointer"
+              className="max-w-[78px] truncate bg-transparent text-[11px] font-medium focus:outline-none cursor-pointer sm:max-w-none sm:text-xs"
               aria-label="English accent selector"
             >
               {COMPANION_LOCALE_OPTIONS.map((opt) => (
@@ -1225,8 +1225,8 @@ export function VoiceCompanion({
 
       {!hasChosenOrbit ? (
         /* 4-ORBIT Chooser Screen: pick one to bring forward; the other 3 wait neatly at the side */
-        <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 pb-8 pt-2">
-          <div className="mx-auto flex w-full max-w-[780px] flex-col items-center text-center">
+        <main className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-4 pb-8 pt-2">
+          <div className="mx-auto my-auto flex w-full max-w-[780px] flex-col items-center text-center">
             <h1 className="font-display text-2xl font-semibold tracking-tight sm:text-3xl">
               Choose your ORBIT
             </h1>
@@ -1284,7 +1284,7 @@ export function VoiceCompanion({
       ) : (
         <>
           {/* Main Focused Stage: ONLY the chosen ORBIT */}
-          <main className="relative flex min-h-0 flex-1 flex-col items-center justify-center px-4 pb-2 pr-14 sm:pr-4">
+          <main className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden px-4 pb-2 pr-[72px] sm:pr-4">
             <div className="relative flex flex-col items-center">
               <DotCharacter
                 emotion={displayedEmotion}
@@ -1343,7 +1343,7 @@ export function VoiceCompanion({
 
             {/* Other 3 ORBITS tucked neatly at the right side for one-tap switching */}
             <aside
-              className="sb-orbit-side-rail fixed right-2.5 top-1/2 z-10 flex flex-col items-center gap-2.5 sm:right-5 sm:gap-3"
+              className="sb-orbit-side-rail absolute right-2 top-1/2 z-10 flex flex-col items-center gap-2 sm:right-5 sm:gap-3"
               aria-label="Switch to another ORBIT"
             >
               {COMPANION_VOICE_OPTIONS.filter((v) => v.id !== voiceId).map((other) => (
@@ -1351,7 +1351,7 @@ export function VoiceCompanion({
                   key={other.id}
                   type="button"
                   onClick={() => handleSelectVoice(other.id)}
-                  className="sb-companion-surface group relative flex flex-col items-center justify-center rounded-2xl p-2 transition-all duration-200 hover:-translate-x-0.5 hover:scale-105 active:scale-95 sm:w-[68px] sm:py-2.5"
+                  className="sb-companion-surface group relative flex w-[58px] flex-col items-center justify-center rounded-2xl px-1 py-2 transition-all duration-200 hover:-translate-x-0.5 hover:scale-105 active:scale-95 sm:w-[68px] sm:p-2 sm:py-2.5"
                   title={`Switch to ${other.name} (${other.tagline})`}
                   aria-label={`Switch to ${other.name}`}
                 >
@@ -1367,7 +1367,7 @@ export function VoiceCompanion({
                       <span className="h-1 w-1 rounded-full bg-[#2b2740]" />
                     </span>
                   </span>
-                  <span className="sb-companion-muted mt-1 hidden text-[10px] font-medium tracking-wide group-hover:opacity-100 sm:block">
+                  <span className="sb-companion-muted mt-1 block text-[9px] font-medium tracking-wide group-hover:opacity-100 sm:text-[10px]">
                     {other.name}
                   </span>
                 </button>
